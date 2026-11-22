@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/prisma";
-import { isImportedQueueEntry } from "@/lib/pool-order";
+import { orderPoolEntries, uniquePoolPlayers } from "@/lib/pool-order";
 import { recalculateMatchStats } from "./match-stats.service";
 import {
   adminLogin,
@@ -386,37 +386,35 @@ export async function syncPoolFromAdminWaitingList(
       where: { status: "Active" },
       orderBy: [{ joinTime: "asc" }, { id: "asc" }],
     });
-    const manualPlayers = new Set(
-      entries.filter((entry) => !isImportedQueueEntry(entry)).map((entry) => entry.playerId)
+    const entriesByPlayer = new Map(
+      uniquePoolPlayers(orderPoolEntries(entries)).map((entry) => [entry.playerId, entry])
     );
-    const importedByPlayer = new Map<string, (typeof entries)[number]>();
-    for (const entry of entries) {
-      if (isImportedQueueEntry(entry) && !importedByPlayer.has(entry.playerId)) {
-        importedByPlayer.set(entry.playerId, entry);
-      }
-    }
 
     let added = 0;
     let updated = 0;
-    const retainedIds = entries
-      .filter((entry) => entry.source === "admin_queue" && !isImportedQueueEntry(entry))
-      .map((entry) => entry.id);
+    const retainedIds: string[] = [];
     for (const player of players) {
-      if (manualPlayers.has(player.id)) continue;
       const adminQueuePosition = positionsByNick.get(player.nick) ?? null;
-      const existing = importedByPlayer.get(player.id);
+      const existing = entriesByPlayer.get(player.id);
       if (existing) {
         retainedIds.push(existing.id);
-        if (existing.adminQueuePosition !== adminQueuePosition) {
+        if (
+          existing.adminQueuePosition !== adminQueuePosition ||
+          existing.source !== "admin_queue" ||
+          existing.joinTime.getTime() !== existing.createdAt.getTime()
+        ) {
           await tx.substitutionPoolEntry.update({
             where: { id: existing.id },
-            data: { adminQueuePosition },
+            // An explicit sync makes the admin queue authoritative again.
+            // A subsequent local return clears this priority until the next sync.
+            data: { adminQueuePosition, source: "admin_queue", joinTime: existing.createdAt },
           });
           updated++;
         }
       } else {
+        const now = new Date();
         const created = await tx.substitutionPoolEntry.create({
-          data: { playerId: player.id, source: "admin_queue", adminQueuePosition, status: "Active" },
+          data: { playerId: player.id, source: "admin_queue", adminQueuePosition, status: "Active", joinTime: now, createdAt: now },
         });
         retainedIds.push(created.id);
         added++;
@@ -424,7 +422,7 @@ export async function syncPoolFromAdminWaitingList(
     }
 
     await tx.substitutionPoolEntry.updateMany({
-      where: { status: "Active", source: "admin_queue", id: { notIn: retainedIds } },
+      where: { status: "Active", id: { notIn: retainedIds } },
       data: { status: "Inactive" },
     });
 
