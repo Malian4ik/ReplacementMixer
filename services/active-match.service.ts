@@ -118,13 +118,8 @@ function isAdminStatusActive(row: string): boolean {
 async function fetchRawGameFromAdmin(): Promise<RawGame | null> {
   if (!BASE) return null;
 
-  try {
-    // Always refresh the Django session. A login page may otherwise be returned
-    // with HTTP 200 and silently force the stale local-match fallback.
-    await adminLogin();
-  } catch {
-    return null;
-  }
+  // Authentication failures are unavailable data, not proof that a match ended.
+  await adminLogin();
 
   // In the current Django list the status column is ordering field 2.
   // Descending order puts Pending/Active before the large Complete archive;
@@ -139,23 +134,32 @@ async function fetchRawGameFromAdmin(): Promise<RawGame | null> {
     ),
   ];
 
+  let validLists = 0;
   for (const url of candidates) {
     let res: Response;
-    try { res = await fetch(url, { headers: getAdminHeaders(), cache: "no-store" }); }
+    try { res = await fetch(url, { headers: getAdminHeaders(), cache: "no-store", signal: AbortSignal.timeout(10_000) }); }
     catch { continue; }
     if (!res.ok) continue;
 
     const html = await res.text();
     const listMatch = html.match(/id="result_list"[^>]*>([\s\S]*)/);
+    if (
+      !listMatch && url === candidates[0] &&
+      /id="changelist-form"/.test(html) && !/name="password"/.test(html)
+    ) return null;
     if (!listMatch) continue;
+    validLists++;
 
     for (const [, row] of [...listMatch[1].matchAll(/<tr[^>]*class="[^"]*row[^"]*"[^>]*>([\s\S]*?)<\/tr>/g)]) {
       if (!isAdminStatusActive(row)) continue;
       const game = parseRowToGame(row);
       if (game) return game;
     }
+    // A successful filtered list is authoritative, including an empty list.
+    if (url === candidates[0]) return null;
   }
 
+  if (validLists === 0) throw new Error("Active match source unavailable");
   return null;
 }
 
@@ -318,6 +322,7 @@ export async function fetchActiveGame(): Promise<ActiveGame | null> {
       if (!raw) raw = await fetchNextRawGameFromAdmin();
     } catch (err) {
       console.error("[active-match] admin scraping failed:", err);
+      throw err;
     }
   }
 
@@ -344,10 +349,8 @@ export async function fetchActiveGame(): Promise<ActiveGame | null> {
   ]);
 
   if (!homeTeam || !awayTeam) {
-    // Teams not found in our DB — can't show roster
-    cacheData = null;
-    cacheFetchedAt = Date.now();
-    return null;
+    // A missing roster is an incomplete response, not an ended match.
+    throw new Error("Active match roster unavailable");
   }
 
   cacheData = { id: raw.id, round: raw.round, slot: raw.slot, homeTeam, awayTeam, substituteQueue };

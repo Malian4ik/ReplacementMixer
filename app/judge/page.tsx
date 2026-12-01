@@ -179,7 +179,11 @@ export default function JudgePage() {
   // Follow the authoritative admin status so the next game appears promptly.
   const { data: activeMatch, isLoading: loadingMatch, refetch: refetchMatch } = useQuery<ActiveGame | null>({
     queryKey: ["active-match"],
-    queryFn: () => fetch("/api/schedule/matches/active", { cache: "no-store" }).then((r) => r.json()),
+    queryFn: async () => {
+      const response = await fetch("/api/schedule/matches/active", { cache: "no-store" });
+      if (!response.ok) throw new Error("Не удалось обновить активный матч");
+      return response.json();
+    },
     refetchInterval: 10 * 1000,
     staleTime: 0,
     refetchOnWindowFocus: true,

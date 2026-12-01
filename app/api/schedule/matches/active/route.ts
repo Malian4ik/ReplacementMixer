@@ -16,6 +16,9 @@ export async function GET() {
     });
   } catch (err) {
     console.error("[GET /api/schedule/matches/active]", err);
-    return NextResponse.json(null);
+    return NextResponse.json(
+      { error: "Не удалось обновить активный матч. Повторите попытку." },
+      { status: 503, headers: { "Cache-Control": "no-store, max-age=0" } }
+    );
   }
 }
