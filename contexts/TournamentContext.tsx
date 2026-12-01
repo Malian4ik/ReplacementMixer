@@ -40,12 +40,18 @@ export function TournamentProvider({ children }: { children: React.ReactNode }) 
   const activeTournament = tournaments.find(t => t.isActive) ?? null;
 
   const switchTournament = async (id: string) => {
-    await fetch("/api/admin/tournaments/activate", {
+    const response = await fetch("/api/admin/tournaments/activate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id }),
+      body: JSON.stringify({
+        id,
+        resetPlayers: activeTournament !== null,
+        resetMatchStats: activeTournament !== null,
+      }),
     });
+    if (!response.ok) throw new Error("Не удалось выбрать турнир");
     await queryClient.invalidateQueries({ queryKey: ["tournaments-synced"] });
+    await queryClient.invalidateQueries({ queryKey: ["active-match"] });
     await queryClient.invalidateQueries({ queryKey: ["teams"] });
     await queryClient.invalidateQueries({ queryKey: ["substitution-pool"] });
     await queryClient.invalidateQueries({ queryKey: ["players"] });
