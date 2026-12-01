@@ -177,7 +177,7 @@ export function buildCompletionEmbed(opts: {
   } else {
     const lines = opts.winners.map(
       (w, i) =>
-        `**${i + 1}.** ${w.resolvedMention} — MMR ${w.mmr} (score: ${w.subScore.toFixed(3)})`
+        `**${i + 1}.** ${w.resolvedMention} — MMR ${w.mmr}`
     );
     embed.setDescription(
       `Команда **${opts.teamName}** получает новых игроков:\n\n${lines.join("\n")}`
@@ -211,7 +211,6 @@ export function buildWinnerEmbed(opts: WinnerEmbedOptions): EmbedBuilder {
     )
     .addFields(
       { name: "MMR", value: String(opts.mmr), inline: true },
-      { name: "SubScore", value: opts.subScore.toFixed(3), inline: true },
       { name: "Фит по роли", value: `${roleFitPct}%`, inline: true },
       { name: "Pool Entry ID", value: `\`${opts.poolEntryId}\``, inline: false }
     )
