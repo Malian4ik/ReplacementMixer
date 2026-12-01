@@ -167,6 +167,11 @@ function decodeHtmlEntities(value: string): string {
     .replace(/&(amp|apos|gt|lt|quot);/gi, (_, entity: string) => named[entity.toLowerCase()]);
 }
 
+// RegExp captures can retain the entire large admin form as a sliced string.
+function detachedText(value: string | undefined): string | undefined {
+  return value ? Buffer.from(value, "utf8").toString("utf8") : undefined;
+}
+
 function fieldText(row: string, fieldName: string): string {
   const cellMatch = row.match(
     new RegExp(`class="field-${fieldName}[^"]*"[^>]*>([\\s\\S]*?)<\\/(?:td|th)>`)
@@ -304,13 +309,13 @@ async function fetchParticipantDetail(uuid: string): Promise<ParticipantDetail> 
     }
   }
 
-  const userUuid = userMatch?.[1];
+  const userUuid = detachedText(userMatch?.[1]);
   if (!userUuid) throw new Error(`Не найден пользователь участника ${uuid}; импорт прерван`);
 
   return {
     qualifyRating: qrMatch?.[1] ? parseFloat(qrMatch[1]) : undefined,
     userUuid,
-    wallet: walletMatch?.[1]?.trim() || undefined,
+    wallet: detachedText(walletMatch?.[1]?.trim()),
     mainRole: roleValue ? ROLE_MAP[roleValue] : undefined,
   };
 }
@@ -442,9 +447,9 @@ async function fetchUserDetail(userUuid: string): Promise<UserDetail> {
     mmr: ratingMatch?.[1] ? parseInt(ratingMatch[1], 10) : undefined,
     mainRole: checkedRoleValue ? ROLE_MAP[checkedRoleValue] : undefined,
     flexRole: checkedFlexValue ? ROLE_MAP[checkedFlexValue] : undefined,
-    telegramId: telegramMatch?.[1]?.trim() || undefined,
-    discordId: discordMatch?.[1]?.trim() || undefined,
-    wallet: eosMatch?.[1]?.trim() || undefined,
+    telegramId: detachedText(telegramMatch?.[1]?.trim()),
+    discordId: detachedText(discordMatch?.[1]?.trim()),
+    wallet: detachedText(eosMatch?.[1]?.trim()),
     steamAccountId: parseSteamAccountId(html),
   };
 }
