@@ -92,6 +92,23 @@ export function getAdminHeaders(): HeadersInit {
   return makeHeaders();
 }
 
+/** Failed detail pages must not silently become players with zero MMR. */
+async function fetchAdminDetailHtml(path: string): Promise<string> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch(`${BASE}${path}`, {
+        headers: makeHeaders(), signal: AbortSignal.timeout(20_000), cache: "no-store",
+      });
+      if (!res.ok) throw new Error(`Admin detail ${path}: HTTP ${res.status}`);
+      const html = await res.text();
+      if (/name="password"/.test(html)) throw new Error("Сессия админки завершилась");
+      return html;
+    } catch (error) { lastError = error; }
+  }
+  throw lastError;
+}
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface AdminTournamentInfo {
@@ -250,12 +267,7 @@ interface ParticipantDetail {
 }
 
 async function fetchParticipantDetail(uuid: string): Promise<ParticipantDetail> {
-  const res = await fetch(
-    `${BASE}/admin/tournaments/participant/${uuid}/change/`,
-    { headers: makeHeaders() }
-  );
-  if (!res.ok) return { qualifyRating: undefined, userUuid: undefined, wallet: undefined, mainRole: undefined };
-  const html = await res.text();
+  const html = await fetchAdminDetailHtml(`/admin/tournaments/participant/${uuid}/change/`);
 
   const qrMatch = html.match(/name="qualify_rating"[^>]*value="([^"]*)"/);
   const userMatch = html.match(/href="\/admin\/users\/user\/([0-9a-f-]{36})\/change\/"/);
@@ -293,6 +305,7 @@ async function fetchParticipantDetail(uuid: string): Promise<ParticipantDetail> 
   }
 
   const userUuid = userMatch?.[1];
+  if (!userUuid) throw new Error(`Не найден пользователь участника ${uuid}; импорт прерван`);
 
   return {
     qualifyRating: qrMatch?.[1] ? parseFloat(qrMatch[1]) : undefined,
@@ -352,14 +365,10 @@ function parseSteamAccountId(html: string): string | undefined {
 }
 
 async function fetchUserDetail(userUuid: string): Promise<UserDetail> {
-  const res = await fetch(
-    `${BASE}/admin/users/user/${userUuid}/change/`,
-    { headers: makeHeaders() }
-  );
-  if (!res.ok) return { mmr: undefined, mainRole: undefined, flexRole: undefined, telegramId: undefined, discordId: undefined, wallet: undefined, steamAccountId: undefined };
-  const html = await res.text();
+  const html = await fetchAdminDetailHtml(`/admin/users/user/${userUuid}/change/`);
 
   const ratingMatch = html.match(/name="rating"[^>]*value="([^"]*)"/);
+  if (!ratingMatch) throw new Error(`Не загружена карточка пользователя ${userUuid}; импорт прерван`);
 
   // preferred_roles is a checkbox group — find the first checked one
   // Robust parsing: scan all <input> tags, check both attribute orderings
@@ -453,7 +462,8 @@ async function batchMap<T, R>(
     const settled = await Promise.allSettled(batch.map(fn));
     for (let j = 0; j < settled.length; j++) {
       const s = settled[j];
-      results[i + j] = s.status === "fulfilled" ? s.value : null;
+      if (s.status === "rejected") throw s.reason;
+      results[i + j] = s.value;
     }
   }
   return results;
@@ -482,15 +492,15 @@ export async function fetchAllParticipants(
 ): Promise<AdminParticipant[]> {
   const rawList = await fetchParticipantList(tournamentId);
 
-  // 2. Fetch participant details (qualifyRating + userUuid) in batches of 8
-  const details = await batchMap(rawList, 8, (p) => fetchParticipantDetail(p.uuid));
+  // Limit concurrent large admin forms to avoid overloading the source.
+  const details = await batchMap(rawList, 2, (p) => fetchParticipantDetail(p.uuid));
 
-  // 3. Fetch user details (mmr, role, telegram, discord) in batches of 8
+  // 3. Fetch user details (mmr, role, telegram, discord).
   const userUuids = details.map((d) => d?.userUuid ?? null);
   const uniqueUuids = [...new Set(userUuids.filter(Boolean) as string[])];
   const userDetailMap = new Map<string, UserDetail>();
 
-  const userDetails = await batchMap(uniqueUuids, 8, (uuid) => fetchUserDetail(uuid));
+  const userDetails = await batchMap(uniqueUuids, 2, (uuid) => fetchUserDetail(uuid));
   for (let i = 0; i < uniqueUuids.length; i++) {
     const ud = userDetails[i];
     if (ud) userDetailMap.set(uniqueUuids[i], ud);
@@ -667,7 +677,7 @@ export async function fetchTeamMemberNicks(
   const seen = new Set<string>();
 
   // Method 1: inline Russian text "Участник {nick} in «…»"
-  for (const [, rawNick] of html.matchAll(/Участник\s+(\S+)\s+in\s+/g)) {
+  for (const [, rawNick] of html.matchAll(/Участник\s+([^<]+?)\s+in\s+«/g)) {
     const nick = decodeHtmlEntities(rawNick);
     if (!seen.has(nick)) { seen.add(nick); nicks.push(nick); }
   }

@@ -68,7 +68,13 @@ export async function importTournamentParticipants(
     data: { tournamentId: tournament.id, status: "Running" },
   });
 
-  const participants = await fetchAllParticipants(externalTournamentId);
+  const participants = await fetchAllParticipants(externalTournamentId).catch(async (error) => {
+    await prisma.adminTournamentSyncRun.update({
+      where: { id: syncRun.id },
+      data: { status: "Failed", finishedAt: new Date(), errorLog: error instanceof Error ? error.message : String(error) },
+    });
+    throw error;
+  });
 
   if (participants.length === 0) {
     await prisma.adminTournamentSyncRun.update({
@@ -260,12 +266,31 @@ export async function importTournamentTeams(
   let created = 0, updated = 0, failed = 0;
   const errors: string[] = [];
 
+  // Resolve every roster before writing any team. A separate participant import
+  // may still be running; never turn unresolved players into empty team slots.
+  const resolvedRosters = new Map<string, string[]>();
+  const assignedPlayers = new Set<string>();
   for (const [teamName, nicks] of teamMap) {
+    if (nicks.length !== 5 || new Set(nicks).size !== 5) {
+      throw new Error(`${teamName}: найдено ${nicks.length} игроков вместо 5. Составы сохранены без изменений`);
+    }
+    const players = await prisma.player.findMany({ where: { nick: { in: nicks } } });
+    const playerMap = new Map(players.map(p => [p.nick, p.id]));
+    const missing = nicks.filter(nick => !playerMap.has(nick));
+    if (missing.length) {
+      throw new Error(`${teamName}: участники ещё не импортированы: ${missing.join(", ")}. Дождитесь завершения импорта участников и повторите импорт команд`);
+    }
+    const ids = nicks.map(nick => playerMap.get(nick)!);
+    if (ids.some(id => assignedPlayers.has(id))) {
+      throw new Error(`${teamName}: игрок указан в нескольких командах. Составы сохранены без изменений`);
+    }
+    ids.forEach(id => assignedPlayers.add(id));
+    resolvedRosters.set(teamName, ids);
+  }
+
+  for (const teamName of teamMap.keys()) {
     try {
-      const players = await prisma.player.findMany({ where: { nick: { in: nicks } } });
-      const playerMap = new Map(players.map(p => [p.nick, p.id]));
-      const ids = nicks.slice(0, 5).map(n => playerMap.get(n) ?? null);
-      while (ids.length < 5) ids.push(null);
+      const ids = resolvedRosters.get(teamName)!;
 
       const playerData = {
         player1Id: ids[0],

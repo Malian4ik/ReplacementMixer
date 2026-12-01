@@ -220,7 +220,7 @@ export default function ImportPage() {
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
             <button
               className="btn btn-sm btn-success"
-              disabled={!selectedId || importMutation.isPending}
+              disabled={!selectedId || importMutation.isPending || teamImportMutation.isPending}
               onClick={() => selectedId && importMutation.mutate(selectedId)}
             >
               {importMutation.isPending ? "Импорт..." : "⬇ Импортировать"}
@@ -270,7 +270,7 @@ export default function ImportPage() {
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
             <button
               className="btn btn-sm btn-success"
-              disabled={!selectedId || teamImportMutation.isPending}
+              disabled={!selectedId || teamImportMutation.isPending || importMutation.isPending}
               onClick={() => selectedId && teamImportMutation.mutate(selectedId)}
             >
               {teamImportMutation.isPending ? "Импорт команд..." : "🏆 Импортировать команды"}

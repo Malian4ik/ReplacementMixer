@@ -1,0 +1,32 @@
+import { fetchAllParticipants } from "../../services/admin-source.service";
+
+const originalFetch = global.fetch;
+const participant = "11111111-1111-1111-1111-111111111111";
+const user = "22222222-2222-2222-2222-222222222222";
+const list = `<table id="result_list"><tr><th class="field-nickname"><a href="/admin/tournaments/participant/${participant}/change/">player name</a></th><td class="field-colored_status">Bid</td></tr></table>`;
+const detail = `<input name="qualify_rating" value="6500"><a href="/admin/users/user/${user}/change/">user</a>`;
+const userDetail = '<input name="rating" value="6500"><input name="preferred_roles" value="MIDLANER" checked><input name="eos_account" value="test.pcash">';
+
+afterEach(() => { global.fetch = originalFetch; });
+
+test("transient detail failures are retried rather than imported as zero MMR", async () => {
+  let participantAttempts = 0;
+  global.fetch = jest.fn(async (url) => {
+    const path = String(url);
+    if (path.includes("participant/?")) return new Response(list);
+    if (path.includes(`/participant/${participant}/`)) {
+      participantAttempts++;
+      return participantAttempts < 3 ? new Response("unavailable", { status: 502 }) : new Response(detail);
+    }
+    return new Response(userDetail);
+  }) as typeof fetch;
+  const result = await fetchAllParticipants("35");
+  expect(participantAttempts).toBe(3);
+  expect(result[0]).toMatchObject({ nick: "player name", mmr: 6500, mainRole: 2, wallet: "test.pcash" });
+});
+
+test("persistent detail failure aborts the import instead of producing empty player data", async () => {
+  global.fetch = jest.fn(async url => String(url).includes("participant/?")
+    ? new Response(list) : new Response("unavailable", { status: 502 })) as typeof fetch;
+  await expect(fetchAllParticipants("35")).rejects.toThrow("HTTP 502");
+});

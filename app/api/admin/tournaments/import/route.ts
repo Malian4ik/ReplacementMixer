@@ -3,6 +3,8 @@ import { importTournamentParticipants } from "@/services/admin-tournament-import
 import { prisma } from "@/lib/prisma";
 import { z } from "zod";
 
+export const maxDuration = 300;
+
 const Schema = z.object({ tournamentId: z.string().min(1) });
 
 export async function POST(req: NextRequest) {
