@@ -30,3 +30,13 @@ test("persistent detail failure aborts the import instead of producing empty pla
     ? new Response(list) : new Response("unavailable", { status: 502 })) as typeof fetch;
   await expect(fetchAllParticipants("35")).rejects.toThrow("HTTP 502");
 });
+
+test("unselected role options cannot silently become a default Carry role", async () => {
+  global.fetch = jest.fn(async url => {
+    const path = String(url);
+    return new Response(path.includes("participant/?") ? list
+      : path.includes(`/participant/${participant}/`) ? detail
+      : '<input name="rating" value="6500"><select name="preferred_roles"><option value="CARRY">Carry</option><option value="MIDLANER">Mid</option></select>');
+  }) as typeof fetch;
+  await expect(fetchAllParticipants("35")).rejects.toThrow("не подтверждены MMR или роль");
+});

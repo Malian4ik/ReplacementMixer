@@ -418,20 +418,6 @@ async function fetchUserDetail(userUuid: string): Promise<UserDetail> {
     }
   }
 
-  // Try 5: role value appears anywhere in HTML as standalone word
-  if (!checkedRoleValue) {
-    for (const roleKey of Object.keys(ROLE_MAP)) {
-      if (new RegExp(`\\b${roleKey}\\b`, "i").test(html)) {
-        checkedRoleValue = roleKey;
-        // Collect all role keys found for flex extraction
-        rawRoleText = Object.keys(ROLE_MAP)
-          .filter(k => new RegExp(`\\b${k}\\b`, "i").test(html))
-          .join(" ");
-        break;
-      }
-    }
-  }
-
   // Extract flex role: second role key found after main role
   let checkedFlexValue: string | undefined;
   if (rawRoleText) {
@@ -516,6 +502,11 @@ export async function fetchAllParticipants(
     const detail = details[i];
     const userUuid = detail?.userUuid;
     const user = userUuid ? userDetailMap.get(userUuid) : undefined;
+    const mmr = user?.mmr ?? detail?.qualifyRating;
+    const mainRole = user?.mainRole ?? detail?.mainRole;
+    if (!mmr || !mainRole || mainRole < 1 || mainRole > 5) {
+      throw new Error(`${raw.nick}: не подтверждены MMR или роль; импорт прерван без записи неполных данных`);
+    }
 
     return {
       nick: raw.nick,
@@ -524,8 +515,8 @@ export async function fetchAllParticipants(
       balance: raw.balance,
       queuePosition: raw.queuePosition,
       qualifyRating: detail?.qualifyRating,
-      mmr: user?.mmr ?? detail?.qualifyRating, // fallback: use qualifyRating as mmr
-      mainRole: user?.mainRole ?? detail?.mainRole,
+      mmr,
+      mainRole,
       flexRole: user?.flexRole,
       telegramId: user?.telegramId,
       discordId: user?.discordId,
