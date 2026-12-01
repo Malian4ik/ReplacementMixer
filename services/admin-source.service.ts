@@ -246,8 +246,8 @@ async function fetchParticipantPage(
       nick,
       uuid: uuidMatch[1],
       tournamentStatus: statusText || "",
-      bidSize: bidStr ? parseFloat(bidStr) : undefined,
-      balance: balStr ? parseFloat(balStr) : undefined,
+      bidSize: bidStr ? parseFloat(bidStr.replace(/\s/g, "").replace(",", ".")) : undefined,
+      balance: balStr ? parseFloat(balStr.replace(/\s/g, "").replace(",", ".")) : undefined,
       queuePosition: queueStr && queueStr !== "-" ? parseInt(queueStr, 10) : undefined,
       team: teamText || undefined,
     });

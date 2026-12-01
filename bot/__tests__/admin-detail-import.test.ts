@@ -3,7 +3,7 @@ import { fetchAllParticipants } from "../../services/admin-source.service";
 const originalFetch = global.fetch;
 const participant = "11111111-1111-1111-1111-111111111111";
 const user = "22222222-2222-2222-2222-222222222222";
-const list = `<table id="result_list"><tr><th class="field-nickname"><a href="/admin/tournaments/participant/${participant}/change/">player name</a></th><td class="field-colored_status">Bid</td></tr></table>`;
+const list = `<table id="result_list"><tr><th class="field-nickname"><a href="/admin/tournaments/participant/${participant}/change/">player name</a></th><td class="field-colored_status">Bid</td><td class="field-bid_size">40,92</td></tr></table>`;
 const detail = `<input name="qualify_rating" value="6500"><a href="/admin/users/user/${user}/change/">user</a>`;
 const userDetail = '<input name="rating" value="6500"><input name="preferred_roles" value="MIDLANER" checked><input name="eos_account" value="test.pcash">';
 
@@ -22,7 +22,7 @@ test("transient detail failures are retried rather than imported as zero MMR", a
   }) as typeof fetch;
   const result = await fetchAllParticipants("35");
   expect(participantAttempts).toBe(3);
-  expect(result[0]).toMatchObject({ nick: "player name", mmr: 6500, mainRole: 2, wallet: "test.pcash" });
+  expect(result[0]).toMatchObject({ nick: "player name", mmr: 6500, mainRole: 2, wallet: "test.pcash", bidSize: 40.92 });
 });
 
 test("persistent detail failure aborts the import instead of producing empty player data", async () => {
