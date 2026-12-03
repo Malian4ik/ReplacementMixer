@@ -40,3 +40,15 @@ test("unselected role options cannot silently become a default Carry role", asyn
   }) as typeof fetch;
   await expect(fetchAllParticipants("35")).rejects.toThrow("не подтверждены MMR или роль");
 });
+
+test("checked admin roles populate both primary and flex positions", async () => {
+  global.fetch = jest.fn(async url => {
+    const path = String(url);
+    return new Response(path.includes("participant/?") ? list
+      : path.includes(`/participant/${participant}/`) ? detail
+      : '<input name="rating" value="6500"><input name="preferred_roles" value="CARRY"><input name="preferred_roles" value="HARD_SUPPORT" id="primary" checked><input checked id="flex" value="SOFT_SUPPORT" name="preferred_roles">');
+  }) as typeof fetch;
+  await expect(fetchAllParticipants("35")).resolves.toMatchObject([
+    { mainRole: 5, flexRole: 4 },
+  ]);
+});

@@ -141,7 +141,8 @@ export async function importTournamentParticipants(
           ...(p.mmr != null ? { mmr: p.mmr } : {}),
           ...(p.bidSize != null ? { stake: p.bidSize } : {}),
           ...(p.mainRole != null ? { mainRole: p.mainRole } : {}),
-          ...(p.flexRole != null ? { flexRole: p.flexRole } : {}),
+          // Clear a stale flex role when the admin now has only one selected role.
+          flexRole: p.flexRole ?? null,
           ...(p.wallet ? { wallet: p.wallet } : {}),
           ...(p.telegramId ? { telegramId: p.telegramId } : {}),
           ...(p.discordId && !hasDiscordConflict ? { discordId: p.discordId } : {}),

@@ -1144,7 +1144,7 @@ function ManualFallback({
                             <b>{r.player.nick}</b>
                             <span style={{ fontSize: 10, color: "var(--text-muted)", marginLeft: 5 }}>
                               {qPos != null && <span style={{ color: "#facc15", fontWeight: 600, marginRight: 3 }}>#{qPos}</span>}
-                              {r.player.mmr.toLocaleString()} · R{r.player.mainRole}
+                              {r.player.mmr.toLocaleString()} · R{r.player.mainRole}{r.player.flexRole != null ? `/R${r.player.flexRole}` : ""}
                             </span>
                           </span>
                           <button
@@ -1198,7 +1198,7 @@ function ManualFallback({
                       {e.player.nick}
                     </span>
                     <span style={{ display: "flex", alignItems: "center", gap: 6, fontFamily: "monospace", flexShrink: 0 }}>
-                      <span style={{ color: "var(--text-secondary)" }}>{e.player.mmr.toLocaleString()} · R{e.player.mainRole}</span>
+                      <span style={{ color: "var(--text-secondary)" }}>{e.player.mmr.toLocaleString()} · R{e.player.mainRole}{e.player.flexRole != null ? `/R${e.player.flexRole}` : ""}</span>
                       {poolSubScores && (
                         <span style={{ color: "var(--accent)", fontSize: 10, fontWeight: 700 }}>
                           {(poolSubScores.get(e.id) ?? 0).toFixed(3)}
