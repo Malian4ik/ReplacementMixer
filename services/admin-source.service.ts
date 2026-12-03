@@ -375,54 +375,48 @@ async function fetchUserDetail(userUuid: string): Promise<UserDetail> {
   const ratingMatch = html.match(/name="rating"[^>]*value="([^"]*)"/);
   if (!ratingMatch) throw new Error(`Не загружена карточка пользователя ${userUuid}; импорт прерван`);
 
-  // preferred_roles is a checkbox group — find the first checked one
-  // Robust parsing: scan all <input> tags, check both attribute orderings
-  let checkedRoleValue: string | undefined;
+  // Keep the source order: the first selected role is primary, the second is flex.
+  const selectedRoles: string[] = [];
+  const addRole = (value: string | undefined) => {
+    const role = value?.toUpperCase();
+    if (role && ROLE_MAP[role] && !selectedRoles.includes(role)) selectedRoles.push(role);
+  };
 
-  // Try 1: <input type="checkbox" name="preferred_roles" value="X" checked>
+  // Checkbox group. The order of HTML attributes is not significant.
   for (const m of html.matchAll(/<input[^>]*>/gi)) {
     const tag = m[0];
     if (/name="preferred_roles"/i.test(tag) && /\bchecked\b/i.test(tag)) {
-      checkedRoleValue = tag.match(/value="([^"]*)"/i)?.[1];
-      if (checkedRoleValue) break;
+      addRole(tag.match(/value="([^"]*)"/i)?.[1]);
     }
   }
 
   // Try 2: <select name="preferred_roles"><option value="X" selected>
-  if (!checkedRoleValue) {
+  if (selectedRoles.length === 0) {
     const selectMatch = html.match(/<select[^>]*name="preferred_roles"[^>]*>([\s\S]*?)<\/select>/i);
     if (selectMatch) {
-      const optMatch =
-        selectMatch[1].match(/<option[^>]*value="([^"]*)"[^>]*\bselected\b/i) ??
-        selectMatch[1].match(/<option[^>]*\bselected\b[^>]*value="([^"]*)"/i);
-      checkedRoleValue = optMatch?.[1];
+      for (const option of selectMatch[1].matchAll(/<option[^>]*>/gi)) {
+        if (/\bselected\b/i.test(option[0])) addRole(option[0].match(/value="([^"]*)"/i)?.[1]);
+      }
     }
   }
 
   // Try 3: Django FilteredSelectMultiple — selected values appear in the "_to" select
-  if (!checkedRoleValue) {
+  if (selectedRoles.length === 0) {
     const toSelectMatch = html.match(/<select[^>]*name="preferred_roles_to"[^>]*>([\s\S]*?)<\/select>/i);
     if (toSelectMatch) {
-      const firstOption = toSelectMatch[1].match(/<option[^>]*value="([^"]*)"/i);
-      checkedRoleValue = firstOption?.[1];
+      for (const option of toSelectMatch[1].matchAll(/<option[^>]*>/gi)) {
+        addRole(option[0].match(/value="([^"]*)"/i)?.[1]);
+      }
     }
   }
 
   // Try 4: readonly display — <div class="field-preferred_roles">...<div class="readonly">CARRY</div>
-  let rawRoleText: string | undefined;
-  if (!checkedRoleValue) {
+  if (selectedRoles.length === 0) {
     const fieldBlock = html.match(/class="[^"]*field-preferred_roles[^"]*"[\s\S]{0,400}?(?:<div[^>]*class="[^"]*readonly[^"]*"[^>]*>([\s\S]*?)<\/div>|<p[^>]*>([\s\S]*?)<\/p>)/i);
     if (fieldBlock) {
-      rawRoleText = (fieldBlock[1] ?? fieldBlock[2] ?? "").replace(/<[^>]+>/g, "").trim();
-      checkedRoleValue = rawRoleText.split(/[^A-Z_]+/i)[0].toUpperCase() || undefined;
+      const rawRoleText = (fieldBlock[1] ?? fieldBlock[2] ?? "").replace(/<[^>]+>/g, "").toUpperCase();
+      for (const token of rawRoleText.split(/[^A-Z_]+/)) addRole(token);
     }
-  }
-
-  // Extract flex role: second role key found after main role
-  let checkedFlexValue: string | undefined;
-  if (rawRoleText) {
-    const tokens = rawRoleText.toUpperCase().split(/[^A-Z_]+/).filter(t => ROLE_MAP[t]);
-    if (tokens.length >= 2) checkedFlexValue = tokens[1];
   }
 
   const telegramMatch = html.match(/name="telegram"\s+[^>]*value="([^"]*)"/);
@@ -431,8 +425,8 @@ async function fetchUserDetail(userUuid: string): Promise<UserDetail> {
 
   return {
     mmr: ratingMatch?.[1] ? parseInt(ratingMatch[1], 10) : undefined,
-    mainRole: checkedRoleValue ? ROLE_MAP[checkedRoleValue] : undefined,
-    flexRole: checkedFlexValue ? ROLE_MAP[checkedFlexValue] : undefined,
+    mainRole: selectedRoles[0] ? ROLE_MAP[selectedRoles[0]] : undefined,
+    flexRole: selectedRoles[1] ? ROLE_MAP[selectedRoles[1]] : undefined,
     telegramId: detachedText(telegramMatch?.[1]?.trim()),
     discordId: detachedText(discordMatch?.[1]?.trim()),
     wallet: detachedText(eosMatch?.[1]?.trim()),
