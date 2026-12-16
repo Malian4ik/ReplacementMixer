@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import { orderPoolEntries, uniquePoolPlayers } from "@/lib/pool-order";
 import { recalculateMatchStats } from "./match-stats.service";
@@ -8,6 +9,7 @@ import {
   fetchParticipantStatuses,
   fetchWaitingList,
   fetchParticipantList,
+  fetchParticipantProfiles,
   fetchTournamentTeams,
   fetchTeamMemberNicks,
   fetchTournamentScheduleData,
@@ -29,189 +31,223 @@ export interface ImportResult {
   errors: string[];
 }
 
-export async function importTournamentParticipants(
-  externalTournamentId: string
-): Promise<ImportResult> {
-  await adminLogin();
+const PARTICIPANT_BATCH_SIZE = 8;
+const IMPORT_MAX_AGE_MS = 60 * 60 * 1000;
 
-  const tournaments = await fetchTournaments();
-  const tournamentInfo = tournaments.find(
-    (t) => String(t.id) === String(externalTournamentId)
-  );
-  if (!tournamentInfo) throw new Error(`Tournament ${externalTournamentId} not found in source`);
+export interface ParticipantImportProgress extends ImportResult {
+  processed: number;
+  done: boolean;
+}
 
-  const parseDate = (s?: string): Date | null => {
-    if (!s) return null;
-    const d = new Date(s);
-    return isNaN(d.getTime()) ? null : d;
+function importProgress(run: {
+  id: string; status: string; created: number; updated: number; failed: number; total: number; errorLog: string | null;
+}): ParticipantImportProgress {
+  return {
+    syncRunId: run.id,
+    created: run.created,
+    updated: run.updated,
+    failed: run.failed,
+    total: run.total,
+    processed: run.created + run.updated + run.failed,
+    done: run.status === "Completed",
+    errors: run.status === "Failed" && run.errorLog ? [run.errorLog] : [],
   };
+}
 
-  // Upsert AdminTournament
-  const tournament = await prisma.adminTournament.upsert({
-    where: { externalId: String(externalTournamentId) },
-    create: {
-      externalId: String(externalTournamentId),
-      name: tournamentInfo.name,
-      status: tournamentInfo.status,
-      startDate: parseDate(tournamentInfo.startDate),
-      endDate: parseDate(tournamentInfo.endDate),
-    },
-    update: {
-      name: tournamentInfo.name,
-      status: tournamentInfo.status,
-      lastSyncedAt: new Date(),
-    },
-  });
+export async function importTournamentParticipants(
+  externalTournamentId: string,
+  continuation?: { syncRunId: string; offset: number },
+): Promise<ParticipantImportProgress> {
+  // Keep each upstream request sequence well inside the hosting limit.
+  const signal = AbortSignal.timeout(100_000);
 
-  // Create sync run
-  const syncRun = await prisma.adminTournamentSyncRun.create({
-    data: { tournamentId: tournament.id, status: "Running" },
-  });
+  const previous = continuation
+    ? await prisma.adminTournamentSyncRun.findFirst({
+        where: { id: continuation.syncRunId, tournament: { externalId: externalTournamentId } },
+        include: { tournament: true },
+      })
+    : null;
 
-  const participants = await fetchAllParticipants(externalTournamentId).catch(async (error) => {
-    await prisma.adminTournamentSyncRun.update({
-      where: { id: syncRun.id },
-      data: { status: "Failed", finishedAt: new Date(), errorLog: error instanceof Error ? error.message : String(error) },
-    });
-    throw error;
-  });
-
-  if (participants.length === 0) {
-    await prisma.adminTournamentSyncRun.update({
-      where: { id: syncRun.id },
-      data: {
-        status: "Failed",
-        finishedAt: new Date(),
-        errorLog: "Источник вернул пустой список участников; существующие данные сохранены",
-      },
-    });
-    throw new Error("Источник вернул пустой список участников; импорт отменён без изменения существующих данных");
+  if (continuation) {
+    if (!previous || !["Running", "Completed"].includes(previous.status)) {
+      throw new Error("Запуск импорта недоступен. Начните импорт снова.");
+    }
+    const progress = importProgress(previous);
+    if (progress.done || continuation.offset < progress.processed) return progress;
+    if (continuation.offset !== progress.processed) throw new Error("Неверная позиция импорта.");
+    if (Date.now() - previous.startedAt.getTime() >= IMPORT_MAX_AGE_MS) {
+      throw new Error("Запуск импорта устарел. Начните импорт снова.");
+    }
   }
 
-  let created = 0;
-  let updated = 0;
-  let failed = 0;
-  const errors: string[] = [];
-  const claimedPlayerIds = new Set<string>();
+  await adminLogin(signal);
+  const rawList = (await fetchParticipantList(externalTournamentId, signal))
+    .sort((a, b) => a.uuid.localeCompare(b.uuid));
+  if (!rawList.length) throw new Error("Админка вернула пустой список участников.");
+  if (new Set(rawList.map((p) => p.uuid)).size !== rawList.length ||
+      new Set(rawList.map((p) => p.nick)).size !== rawList.length) {
+    throw new Error("В списке турнира повторяются участники. Обновите список и повторите импорт.");
+  }
+  const sourceNicks = new Set(rawList.map((participant) => participant.nick));
+  const fingerprint = createHash("sha256")
+    .update(JSON.stringify(rawList.map((p) => [p.uuid, p.nick])))
+    .digest("hex");
 
-  for (const p of participants) {
-    if (!p.nick) {
-      failed++;
-      errors.push(`Participant with empty nick skipped`);
-      continue;
+  if (!previous) {
+    const tournamentInfo = (await fetchTournaments(signal)).find(
+      (t) => String(t.id) === externalTournamentId,
+    );
+    if (!tournamentInfo) throw new Error("Турнир не найден в админке.");
+    const parseDate = (value?: string) => {
+      const date = value ? new Date(value) : null;
+      return date && Number.isFinite(date.getTime()) ? date : null;
+    };
+    const run = await prisma.$transaction(async (tx) => {
+      const tournament = await tx.adminTournament.upsert({
+        where: { externalId: externalTournamentId },
+        create: {
+          externalId: externalTournamentId,
+          name: tournamentInfo.name,
+          status: tournamentInfo.status,
+          startDate: parseDate(tournamentInfo.startDate),
+          endDate: parseDate(tournamentInfo.endDate),
+        },
+        update: { name: tournamentInfo.name, status: tournamentInfo.status },
+      });
+      const current = await tx.adminTournamentSyncRun.findFirst({
+        where: {
+          tournamentId: tournament.id,
+          status: "Running",
+          total: rawList.length,
+          errorLog: fingerprint,
+          startedAt: { gt: new Date(Date.now() - IMPORT_MAX_AGE_MS) },
+        },
+        orderBy: { startedAt: "desc" },
+      });
+      if (current) return current;
+      await tx.adminTournamentSyncRun.updateMany({
+        where: { tournamentId: tournament.id, status: "Running" },
+        data: { status: "Failed", finishedAt: new Date(), errorLog: "Начат новый импорт участников." },
+      });
+      return tx.adminTournamentSyncRun.create({
+        // Store the list fingerprint until completion so retries can verify the same participant list.
+        data: { tournamentId: tournament.id, total: rawList.length, errorLog: fingerprint },
+      });
+    });
+    return importProgress(run);
+  }
+
+  if (previous.total !== rawList.length || previous.errorLog !== fingerprint) {
+    throw new Error("Список участников изменился. Нажмите «Импортировать» для нового запуска.");
+  }
+  const offset = importProgress(previous).processed;
+  const participants = await fetchParticipantProfiles(rawList.slice(offset, offset + PARTICIPANT_BATCH_SIZE), signal);
+
+  return prisma.$transaction(async (tx) => {
+    const claimed = await tx.adminTournamentSyncRun.updateMany({
+      where: { id: previous.id, status: "Running", created: previous.created, updated: previous.updated },
+      data: { updated: { increment: 0 } },
+    });
+    if (claimed.count === 0) {
+      const latest = await tx.adminTournamentSyncRun.findUniqueOrThrow({ where: { id: previous.id } });
+      if (latest.status === "Failed") throw new Error("Запуск заменён новым импортом.");
+      return importProgress(latest);
     }
 
-    try {
-      const existingByNick = await prisma.player.findUnique({ where: { nick: p.nick } });
-      const discordOwner = p.discordId
-        ? await prisma.player.findUnique({ where: { discordId: p.discordId } })
+    let created = 0;
+    let updated = 0;
+    for (const participant of participants) {
+      const byNick = await tx.player.findUnique({ where: { nick: participant.nick } });
+      const discordOwner = participant.discordId
+        ? await tx.player.findUnique({ where: { discordId: participant.discordId } })
         : null;
-
-      // A Discord account identifies a renamed player only while it has not
-      // already been claimed by another participant in this import. Duplicate
-      // Discord values in the source must not collapse two players into one.
-      const canMatchByDiscord = discordOwner && !claimedPlayerIds.has(discordOwner.id);
-      const existing = existingByNick ?? (canMatchByDiscord ? discordOwner : null);
-      const hasDiscordConflict = Boolean(
-        p.discordId && discordOwner && discordOwner.id !== existing?.id
-      );
-      const playedBefore = existing != null;
-
-      // If tournamentStatus contains "disqualif" → mark as disqualified on our site
-      const isDisq = /disqualif/i.test(p.tournamentStatus ?? "");
-
-      const createData = {
-          nick: p.nick,
-          mmr: p.mmr ?? 0,
-          stake: p.bidSize ?? 0,
-          mainRole: p.mainRole ?? 1,
-          flexRole: p.flexRole ?? null,
-          wallet: p.wallet ?? null,
-          telegramId: p.telegramId ?? null,
-          discordId: hasDiscordConflict ? null : (p.discordId ?? null),
-          hasPlayedBefore: false,
-          adminParticipationCount: 1,
-          lastImportedTournamentName: tournamentInfo.name,
-          lastSyncedAt: new Date(),
-          isDisqualified: isDisq,
-          isActiveInDatabase: !isDisq,
-      };
-      const updateData = {
-          ...(existing?.nick !== p.nick ? { nick: p.nick } : {}),
-          ...(p.mmr != null ? { mmr: p.mmr } : {}),
-          ...(p.bidSize != null ? { stake: p.bidSize } : {}),
-          ...(p.mainRole != null ? { mainRole: p.mainRole } : {}),
-          // Clear a stale flex role when the admin now has only one selected role.
-          flexRole: p.flexRole ?? null,
-          ...(p.wallet ? { wallet: p.wallet } : {}),
-          ...(p.telegramId ? { telegramId: p.telegramId } : {}),
-          ...(p.discordId && !hasDiscordConflict ? { discordId: p.discordId } : {}),
-          ...(p.steamAccountId ? { steamAccountId: p.steamAccountId } : {}),
-          hasPlayedBefore: playedBefore,
-          adminParticipationCount: { increment: 1 },
-          lastImportedTournamentName: tournamentInfo.name,
-          lastSyncedAt: new Date(),
-          ...(isDisq ? { isDisqualified: true, isActiveInDatabase: false } : {}),
+      const byDiscordParticipation = discordOwner
+        ? await tx.playerTournamentParticipation.findUnique({
+            where: { playerId_tournamentId: { playerId: discordOwner.id, tournamentId: previous.tournamentId } },
+          })
+        : null;
+      // One Discord account must not merge two rows of the same source list.
+      const ownerIsAnotherSourceRow = discordOwner && sourceNicks.has(discordOwner.nick);
+      const alreadyImported = byDiscordParticipation && byDiscordParticipation.updatedAt >= previous.startedAt;
+      const existing = byNick ?? (ownerIsAnotherSourceRow || alreadyImported ? null : discordOwner);
+      const existingParticipation = existing
+        ? (existing.id === discordOwner?.id
+            ? byDiscordParticipation
+            : await tx.playerTournamentParticipation.findUnique({
+                where: { playerId_tournamentId: { playerId: existing.id, tournamentId: previous.tournamentId } },
+              }))
+        : null;
+      const discordId = !discordOwner || discordOwner.id === existing?.id ? participant.discordId : undefined;
+      const playedBefore = existingParticipation?.playedBefore ?? Boolean(existing);
+      const isDisqualified = /disqualif/i.test(participant.tournamentStatus ?? "");
+      const status = isDisqualified ? { isDisqualified: true, isActiveInDatabase: false } : {};
+      const profile = {
+        mmr: participant.mmr,
+        mainRole: participant.mainRole,
+        flexRole: participant.flexRole ?? null,
+        stake: participant.bidSize,
+        wallet: participant.wallet || undefined,
+        telegramId: participant.telegramId || undefined,
+        discordId: discordId || undefined,
+        steamAccountId: participant.steamAccountId || undefined,
+        lastImportedTournamentName: previous.tournament.name,
+        lastSyncedAt: new Date(),
+        ...status,
       };
       const player = existing
-        ? await prisma.player.update({ where: { id: existing.id }, data: updateData })
-        : await prisma.player.create({ data: createData });
-      claimedPlayerIds.add(player.id);
-
-      // Upsert participation record
-      await prisma.playerTournamentParticipation.upsert({
-        where: { playerId_tournamentId: { playerId: player.id, tournamentId: tournament.id } },
-        create: {
-          playerId: player.id,
-          tournamentId: tournament.id,
-          participationCount: 1,
-          playedBefore,
-          tournamentStatus: p.tournamentStatus ?? null,
-          queuePosition: p.queuePosition ?? null,
-          qualifyRating: p.qualifyRating ?? null,
-          bidSize: p.bidSize ?? null,
-          balance: p.balance ?? null,
-        },
-        update: {
-          participationCount: { increment: 1 },
-          playedBefore,
-          tournamentStatus: p.tournamentStatus ?? null,
-          queuePosition: p.queuePosition ?? null,
-          qualifyRating: p.qualifyRating ?? null,
-          bidSize: p.bidSize ?? null,
-          balance: p.balance ?? null,
-        },
+        ? await tx.player.update({
+            where: { id: existing.id },
+            data: {
+              ...profile,
+              nick: participant.nick,
+              hasPlayedBefore: playedBefore,
+              ...(existingParticipation ? {} : { adminParticipationCount: { increment: 1 } }),
+            },
+          })
+        : await tx.player.create({
+            data: {
+              ...profile,
+              nick: participant.nick,
+              mmr: participant.mmr!,
+              mainRole: participant.mainRole!,
+              stake: participant.bidSize ?? 0,
+              adminParticipationCount: 1,
+            },
+          });
+      const tournamentData = {
+        playedBefore,
+        tournamentStatus: participant.tournamentStatus ?? null,
+        queuePosition: participant.queuePosition ?? null,
+        qualifyRating: participant.qualifyRating ?? null,
+        bidSize: participant.bidSize ?? null,
+        balance: participant.balance ?? null,
+      };
+      await tx.playerTournamentParticipation.upsert({
+        where: { playerId_tournamentId: { playerId: player.id, tournamentId: previous.tournamentId } },
+        create: { ...tournamentData, playerId: player.id, tournamentId: previous.tournamentId },
+        update: tournamentData,
       });
-
       if (existing) updated++;
       else created++;
-    } catch (err: unknown) {
-      failed++;
-      const msg = err instanceof Error ? err.message : String(err);
-      errors.push(`${p.nick}: ${msg}`);
     }
-  }
 
-  // Finalize sync run
-  await prisma.adminTournamentSyncRun.update({
-    where: { id: syncRun.id },
-    data: {
-      status: "Completed",
-      finishedAt: new Date(),
-      created,
-      updated,
-      failed,
-      total: participants.length,
-      errorLog: errors.length > 0 ? errors.slice(0, 20).join("\n") : null,
-    },
-  });
-
-  await prisma.adminTournament.update({
-    where: { id: tournament.id },
-    data: { participantCount: created + updated, lastSyncedAt: new Date() },
-  });
-
-  return { syncRunId: syncRun.id, created, updated, failed, total: participants.length, errors };
+    const done = offset + participants.length === previous.total;
+    const saved = await tx.adminTournamentSyncRun.update({
+      where: { id: previous.id },
+      data: {
+        created: { increment: created },
+        updated: { increment: updated },
+        ...(done ? { status: "Completed", finishedAt: new Date(), errorLog: null } : {}),
+      },
+    });
+    if (done) {
+      await tx.adminTournament.update({
+        where: { id: previous.tournamentId },
+        data: { participantCount: saved.total, lastSyncedAt: new Date() },
+      });
+    }
+    return importProgress(saved);
+  }, { timeout: 30_000 });
 }
 
 export interface TeamImportResult {
@@ -399,11 +435,27 @@ export async function syncPoolFromAdminWaitingList(
   }
 
   return prisma.$transaction(async (tx) => {
-    const players = await tx.player.findMany({
-      where: { nick: { in: [...positionsByNick.keys()] } },
-      select: { id: true, nick: true },
+    const tournament = await tx.adminTournament.findUnique({
+      where: { externalId: externalTournamentId },
+      select: { id: true },
     });
-    const notFound = positionsByNick.size - players.length;
+    const recentImport = tournament && await tx.adminTournamentSyncRun.findFirst({
+      where: { tournamentId: tournament.id },
+      orderBy: { startedAt: "desc" },
+      select: { status: true },
+    });
+    if (recentImport?.status === "Running") {
+      throw new Error("Дождитесь завершения импорта участников перед обновлением очереди.");
+    }
+    const importedPlayers = await tx.player.findMany({
+      where: { nick: { in: [...positionsByNick.keys()] } },
+      select: { id: true, nick: true, mmr: true, mainRole: true, isDisqualified: true, isActiveInDatabase: true },
+    });
+    if (importedPlayers.length !== positionsByNick.size ||
+        importedPlayers.some(player => player.mmr <= 0 || player.mainRole < 1 || player.mainRole > 5)) {
+      throw new Error("Для части очереди нет данных участников. Завершите импорт перед обновлением очереди.");
+    }
+    const players = importedPlayers.filter(player => !player.isDisqualified && player.isActiveInDatabase);
     if (players.length === 0) {
       throw new Error("Игроки из списка ожидания не найдены в базе замен");
     }
@@ -452,7 +504,7 @@ export async function syncPoolFromAdminWaitingList(
       data: { status: "Inactive" },
     });
 
-    return { added, updated, notFound, errors: [] };
+    return { added, updated, notFound: 0, errors: [] };
   }, { timeout: 30_000 });
 }
 

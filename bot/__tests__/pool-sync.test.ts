@@ -16,7 +16,12 @@ function entry(id: string, playerId: string, source: string, position: number | 
 
 function database(entries: ReturnType<typeof entry>[]) {
   const tx = {
-    player: { findMany: jest.fn(async () => [{ id: "a", nick: "A" }, { id: "b", nick: "B" }]) },
+    adminTournament: { findUnique: jest.fn(async () => ({ id: "tournament" })) },
+    adminTournamentSyncRun: { findFirst: jest.fn(async (): Promise<{ status: string } | null> => ({ status: "Completed" })) },
+    player: { findMany: jest.fn(async () => [
+      { id: "a", nick: "A", mmr: 6000, mainRole: 1, isActiveInDatabase: true },
+      { id: "b", nick: "B", mmr: 6500, mainRole: 2, isActiveInDatabase: true },
+    ]) },
     substitutionPoolEntry: {
       findMany: jest.fn(async () => entries.filter(e => e.status === "Active")),
       update: jest.fn(async ({ where, data }) => Object.assign(entries.find(e => e.id === where.id)!, data)),
@@ -70,5 +75,19 @@ test("an empty source leaves the existing pool intact", async () => {
   const tx = database([entry("a", "a", "returned", null)]);
   (fetchWaitingList as jest.Mock).mockResolvedValue([]);
   await expect(syncPoolFromAdminWaitingList("34")).rejects.toThrow("Источник вернул пустой список ожидания");
+  expect(tx.substitutionPoolEntry.updateMany).not.toHaveBeenCalled();
+});
+
+test("a running participant import leaves the existing replacement queue unchanged", async () => {
+  const tx = database([entry("old", "old", "admin_queue", 1)]);
+  tx.adminTournamentSyncRun.findFirst.mockResolvedValue({ status: "Running" });
+  await expect(syncPoolFromAdminWaitingList("36")).rejects.toThrow("Дождитесь завершения импорта");
+  expect(tx.substitutionPoolEntry.updateMany).not.toHaveBeenCalled();
+});
+
+test("an incomplete player list cannot replace the current queue", async () => {
+  const tx = database([entry("old", "old", "admin_queue", 1)]);
+  tx.player.findMany.mockResolvedValue([{ id: "a", nick: "A", mmr: 6000, mainRole: 1, isActiveInDatabase: true }]);
+  await expect(syncPoolFromAdminWaitingList("36")).rejects.toThrow("Для части очереди нет данных");
   expect(tx.substitutionPoolEntry.updateMany).not.toHaveBeenCalled();
 });

@@ -29,12 +29,13 @@ const BROWSER_HEADERS = {
 
 // ─── Auth ────────────────────────────────────────────────────────────────────
 
-export async function adminLogin(): Promise<void> {
+export async function adminLogin(signal?: AbortSignal): Promise<void> {
   if (!BASE) throw new Error("ADMIN_SOURCE_URL not configured");
 
   // 1. GET login page → CSRF token + csrftoken cookie
   const loginPageRes = await fetch(`${BASE}/admin/login/`, {
     headers: BROWSER_HEADERS,
+    signal,
     cache: "no-store",
   });
   const loginHtml = await loginPageRes.text();
@@ -55,6 +56,7 @@ export async function adminLogin(): Promise<void> {
   // 2. POST login form — Django returns 302 with sessionid
   const loginRes = await fetch(`${BASE}/admin/login/`, {
     method: "POST",
+    signal,
     headers: {
       ...BROWSER_HEADERS,
       "Content-Type": "application/x-www-form-urlencoded",
@@ -93,12 +95,14 @@ export function getAdminHeaders(): HeadersInit {
 }
 
 /** Failed detail pages must not silently become players with zero MMR. */
-async function fetchAdminDetailHtml(path: string): Promise<string> {
+async function fetchAdminDetailHtml(path: string, signal?: AbortSignal): Promise<string> {
   let lastError: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
+    signal?.throwIfAborted();
     try {
+      const timeout = AbortSignal.timeout(20_000);
       const res = await fetch(`${BASE}${path}`, {
-        headers: makeHeaders(), signal: AbortSignal.timeout(20_000), cache: "no-store",
+        headers: makeHeaders(), signal: signal ? AbortSignal.any([signal, timeout]) : timeout, cache: "no-store",
       });
       if (!res.ok) throw new Error(`Admin detail ${path}: HTTP ${res.status}`);
       const html = await res.text();
@@ -145,8 +149,8 @@ export interface AdminTeamInfo {
 
 // ─── Tournament list ──────────────────────────────────────────────────────────
 
-export async function fetchTournaments(): Promise<AdminTournamentInfo[]> {
-  const res = await fetch(`${BASE}/admin/tournaments/tournament/`, { headers: makeHeaders() });
+export async function fetchTournaments(signal?: AbortSignal): Promise<AdminTournamentInfo[]> {
+  const res = await fetch(`${BASE}/admin/tournaments/tournament/`, { headers: makeHeaders(), signal, cache: "no-store" });
   if (!res.ok) throw new Error(`fetchTournaments failed: ${res.status}`);
   return parseTournamentList(await res.text());
 }
@@ -216,10 +220,11 @@ interface RawListParticipant {
 
 async function fetchParticipantPage(
   tournamentId: string | number,
-  page: number
+  page: number,
+  signal?: AbortSignal
 ): Promise<{ items: RawListParticipant[]; hasMore: boolean }> {
   const url = `${BASE}/admin/tournaments/participant/?tournament__id__exact=${tournamentId}&p=${page}`;
-  const res = await fetch(url, { headers: makeHeaders() });
+  const res = await fetch(url, { headers: makeHeaders(), signal, cache: "no-store" });
   if (!res.ok) throw new Error(`fetchParticipants page=${page} failed: ${res.status}`);
   const html = await res.text();
 
@@ -271,8 +276,8 @@ interface ParticipantDetail {
   mainRole: number | undefined;
 }
 
-async function fetchParticipantDetail(uuid: string): Promise<ParticipantDetail> {
-  const html = await fetchAdminDetailHtml(`/admin/tournaments/participant/${uuid}/change/`);
+async function fetchParticipantDetail(uuid: string, signal?: AbortSignal): Promise<ParticipantDetail> {
+  const html = await fetchAdminDetailHtml(`/admin/tournaments/participant/${uuid}/change/`, signal);
 
   const qrMatch = html.match(/name="qualify_rating"[^>]*value="([^"]*)"/);
   const userMatch = html.match(/href="\/admin\/users\/user\/([0-9a-f-]{36})\/change\/"/);
@@ -369,8 +374,8 @@ function parseSteamAccountId(html: string): string | undefined {
   return undefined;
 }
 
-async function fetchUserDetail(userUuid: string): Promise<UserDetail> {
-  const html = await fetchAdminDetailHtml(`/admin/users/user/${userUuid}/change/`);
+async function fetchUserDetail(userUuid: string, signal?: AbortSignal): Promise<UserDetail> {
+  const html = await fetchAdminDetailHtml(`/admin/users/user/${userUuid}/change/`, signal);
 
   const ratingMatch = html.match(/name="rating"[^>]*value="([^"]*)"/);
   if (!ratingMatch) throw new Error(`Не загружена карточка пользователя ${userUuid}; импорт прерван`);
@@ -458,12 +463,13 @@ async function batchMap<T, R>(
 
 /** Read only the participant list, including team and participant ID when available. */
 export async function fetchParticipantList(
-  tournamentId: string | number
+  tournamentId: string | number,
+  signal?: AbortSignal
 ): Promise<RawListParticipant[]> {
   const rawList: RawListParticipant[] = [];
   let page = 1;
   while (true) {
-    const { items, hasMore } = await fetchParticipantPage(tournamentId, page);
+    const { items, hasMore } = await fetchParticipantPage(tournamentId, page, signal);
     rawList.push(...items);
     if (!hasMore || page >= 50) break;
     page++;
@@ -475,17 +481,22 @@ export async function fetchParticipantList(
 export async function fetchAllParticipants(
   tournamentId: string | number
 ): Promise<AdminParticipant[]> {
-  const rawList = await fetchParticipantList(tournamentId);
+  return fetchParticipantProfiles(await fetchParticipantList(tournamentId));
+}
 
+export async function fetchParticipantProfiles(
+  rawList: RawListParticipant[],
+  signal?: AbortSignal
+): Promise<AdminParticipant[]> {
   // Limit concurrent large admin forms to avoid overloading the source.
-  const details = await batchMap(rawList, 2, (p) => fetchParticipantDetail(p.uuid));
+  const details = await batchMap(rawList, 2, (p) => fetchParticipantDetail(p.uuid, signal));
 
   // 3. Fetch user details (mmr, role, telegram, discord).
   const userUuids = details.map((d) => d?.userUuid ?? null);
   const uniqueUuids = [...new Set(userUuids.filter(Boolean) as string[])];
   const userDetailMap = new Map<string, UserDetail>();
 
-  const userDetails = await batchMap(uniqueUuids, 2, (uuid) => fetchUserDetail(uuid));
+  const userDetails = await batchMap(uniqueUuids, 2, (uuid) => fetchUserDetail(uuid, signal));
   for (let i = 0; i < uniqueUuids.length; i++) {
     const ud = userDetails[i];
     if (ud) userDetailMap.set(uniqueUuids[i], ud);
@@ -496,6 +507,7 @@ export async function fetchAllParticipants(
     const detail = details[i];
     const userUuid = detail?.userUuid;
     const user = userUuid ? userDetailMap.get(userUuid) : undefined;
+    if (!user) throw new Error(`${raw.nick}: профиль не загружен, обе роли не проверены`);
     const mmr = user?.mmr ?? detail?.qualifyRating;
     const mainRole = user?.mainRole ?? detail?.mainRole;
     if (!mmr || !mainRole || mainRole < 1 || mainRole > 5) {

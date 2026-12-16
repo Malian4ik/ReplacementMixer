@@ -33,6 +33,11 @@ interface ImportResult {
   errors: string[];
 }
 
+interface ParticipantImportProgress extends ImportResult {
+  processed: number;
+  done: boolean;
+}
+
 interface TeamImportResult {
   created: number;
   updated: number;
@@ -61,6 +66,7 @@ export default function ImportPage() {
   const { user } = useUser();
   const [selectedId, setSelectedId] = useState("");
   const [lastResult, setLastResult] = useState<ImportResult | null>(null);
+  const [importProgress, setImportProgress] = useState<ParticipantImportProgress | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [teamResult, setTeamResult] = useState<TeamImportResult | null>(null);
   const [teamError, setTeamError] = useState<string | null>(null);
@@ -84,14 +90,28 @@ export default function ImportPage() {
 
   const importMutation = useMutation({
     mutationFn: async (tournamentId: string) => {
-      const res = await fetch("/api/admin/tournaments/import", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tournamentId }),
-      });
-      const data = await readApiJson(res);
-      if (!res.ok) throw new Error(data.error ?? "Ошибка импорта");
-      return data as ImportResult;
+      setImportProgress(null);
+      setLastResult(null);
+      setImportError(null);
+      let progress: ParticipantImportProgress | undefined;
+      do {
+        const res = await fetch("/api/admin/tournaments/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            tournamentId,
+            continuation: progress && { syncRunId: progress.syncRunId, offset: progress.processed },
+          }),
+        });
+        const data = await readApiJson(res);
+        if (!res.ok) throw new Error(data.error ?? "Ошибка импорта");
+        if (progress && !data.done && data.processed <= progress.processed) {
+          throw new Error("Импорт остановился. Нажмите «Импортировать», чтобы продолжить.");
+        }
+        progress = data as ParticipantImportProgress;
+        setImportProgress(progress);
+      } while (!progress.done);
+      return progress;
     },
     onSuccess: (data) => {
       setLastResult(data);
@@ -101,6 +121,7 @@ export default function ImportPage() {
     onError: (e: Error) => {
       setImportError(e.message);
       setLastResult(null);
+      refetchRuns();
     },
   });
 
@@ -230,7 +251,7 @@ export default function ImportPage() {
 
           {importMutation.isPending && (
             <div style={{ marginTop: 12, padding: "8px 12px", background: "rgba(0,212,232,0.06)", border: "1px solid rgba(0,212,232,0.2)", borderRadius: 6, fontSize: 12, color: "var(--accent)" }}>
-              Загружаю участников со всех страниц... это может занять до 30 сек.
+              {importProgress ? `Участники: ${importProgress.processed} из ${importProgress.total}` : "Загружаю список участников…"}
             </div>
           )}
 
@@ -320,7 +341,7 @@ export default function ImportPage() {
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
             <button
               className="btn btn-sm btn-success"
-              disabled={!selectedId || poolSyncMutation.isPending}
+              disabled={!selectedId || poolSyncMutation.isPending || importMutation.isPending}
               onClick={() => selectedId && poolSyncMutation.mutate(selectedId)}
             >
               {poolSyncMutation.isPending ? "Синхронизация..." : "⏳ Синхронизировать пул"}
