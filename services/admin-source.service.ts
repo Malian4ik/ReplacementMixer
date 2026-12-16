@@ -605,7 +605,8 @@ const TEAM_URL_CANDIDATES = [
 
 /** Read team pages filtered by the selected Django tournament ID. */
 export async function fetchTournamentTeams(
-  tournamentId: string | number
+  tournamentId: string | number,
+  signal?: AbortSignal
 ): Promise<AdminTeamInfo[]> {
   for (const path of TEAM_URL_CANDIDATES) {
     const modelSlug = path.split("/").pop()!;
@@ -614,7 +615,7 @@ export async function fetchTournamentTeams(
 
     for (let page = 1; page <= 20; page++) {
       if (page > 1) query.set("p", String(page));
-      const res = await fetch(`${BASE}/admin/${path}/?${query}`, { headers: makeHeaders() });
+      const res = await fetch(`${BASE}/admin/${path}/?${query}`, { headers: makeHeaders(), signal, cache: "no-store" });
       if (!res.ok) {
         if (page > 1) throw new Error(`Не удалось загрузить страницу команд ${page}: ${res.status}`);
         break;

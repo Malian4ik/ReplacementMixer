@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { prisma } from "@/lib/prisma";
+import type { Prisma } from "@/app/generated/prisma/client";
 import { orderPoolEntries, uniquePoolPlayers } from "@/lib/pool-order";
 import { recalculateMatchStats } from "./match-stats.service";
 import {
@@ -258,6 +259,114 @@ export interface TeamImportResult {
   errors: string[];
 }
 
+type TeamImportContinuation = { syncRunId: string; offset: number };
+
+interface TeamImportProgress extends TeamImportResult {
+  syncRunId: string;
+  processed: number;
+  done: boolean;
+}
+
+interface TeamImportState {
+  teams: { id: string; name: string; modelSlug?: string }[];
+  participants: [string, string][];
+  rosters: [string, string[]][];
+}
+
+const TEAM_IMPORT_RUNNING = "TeamImportRunning";
+const TEAM_IMPORT_COMPLETED = "TeamImportCompleted";
+const TEAM_IMPORT_BATCH = 2;
+
+export async function importTournamentTeamBatch(
+  externalTournamentId: string,
+  continuation?: TeamImportContinuation,
+): Promise<TeamImportProgress> {
+  const signal = AbortSignal.timeout(100_000);
+  const tournament = await prisma.adminTournament.findUnique({ where: { externalId: externalTournamentId } });
+  if (!tournament) throw new Error("Сначала импортируйте участников турнира.");
+
+  const progress = (run: { id: string; status: string; created: number; updated: number; failed: number; total: number }, processed: number): TeamImportProgress => ({
+    syncRunId: run.id, processed, total: run.total, created: run.created, updated: run.updated, failed: run.failed,
+    errors: [], done: run.status === TEAM_IMPORT_COMPLETED,
+  });
+
+  if (!continuation) {
+    const startedSince = new Date(Date.now() - IMPORT_MAX_AGE_MS);
+    const where = { tournamentId: tournament.id, status: TEAM_IMPORT_RUNNING, startedAt: { gt: startedSince } };
+    const current = await prisma.adminTournamentSyncRun.findFirst({ where, orderBy: { startedAt: "desc" } });
+    if (current?.errorLog) return progress(current, (JSON.parse(current.errorLog) as TeamImportState).rosters.length);
+
+    await adminLogin(signal);
+    const teams = await fetchTournamentTeams(externalTournamentId, signal);
+    const participants = await fetchParticipantList(externalTournamentId, signal);
+    if (!teams.length || teams.some(team => team.id.startsWith("__idx_")) ||
+        new Set(teams.map(team => team.name)).size !== teams.length) {
+      throw new Error("Не удалось подтвердить список команд в админке.");
+    }
+    if (participants.length < teams.length * 5) throw new Error("Список участников турнира неполный.");
+    const state: TeamImportState = { teams, participants: participants.map(p => [p.uuid, p.nick]), rosters: [] };
+    const run = await prisma.adminTournamentSyncRun.create({
+      data: { tournamentId: tournament.id, status: TEAM_IMPORT_RUNNING, total: teams.length, errorLog: JSON.stringify(state) },
+    });
+    return progress(run, 0);
+  }
+
+  const run = await prisma.adminTournamentSyncRun.findFirst({
+    where: { id: continuation.syncRunId, tournamentId: tournament.id },
+  });
+  if (!run || ![TEAM_IMPORT_RUNNING, TEAM_IMPORT_COMPLETED].includes(run.status)) {
+    throw new Error("Запуск импорта команд недоступен. Начните импорт снова.");
+  }
+  if (run.status === TEAM_IMPORT_COMPLETED) return progress(run, run.total);
+  if (!run.errorLog || Date.now() - run.startedAt.getTime() >= IMPORT_MAX_AGE_MS) {
+    throw new Error("Запуск импорта команд устарел. Начните импорт снова.");
+  }
+  const state = JSON.parse(run.errorLog) as TeamImportState;
+  const offset = state.rosters.length;
+  if (continuation.offset < offset) return progress(run, offset);
+  if (continuation.offset !== offset) throw new Error("Неверная позиция импорта команд.");
+
+  await adminLogin(signal);
+  const uuidToNick = new Map(state.participants);
+  const nickSet = new Set(uuidToNick.values());
+  const batch = await Promise.all(state.teams.slice(offset, offset + TEAM_IMPORT_BATCH).map(async (team) => {
+    try {
+      const nicks = await fetchTeamMemberNicks(team.id, uuidToNick, team.modelSlug, signal);
+      if (nicks.length !== 5 || new Set(nicks).size !== 5 || nicks.some(nick => !nickSet.has(nick))) {
+        throw new Error("Не удалось подтвердить все пять мест в составе.");
+      }
+      return [team.name, nicks] as [string, string[]];
+    } catch (error) {
+      throw new Error(`${team.name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }));
+  state.rosters.push(...batch);
+  const done = state.rosters.length === run.total;
+  return prisma.$transaction(async (tx) => {
+    // Claim this batch before publishing results. A delayed duplicate request cannot write twice.
+    const claimed = await tx.adminTournamentSyncRun.updateMany({
+      where: { id: run.id, status: TEAM_IMPORT_RUNNING, errorLog: run.errorLog },
+      data: { errorLog: JSON.stringify(state) },
+    });
+    if (claimed.count === 0) {
+      const latest = await tx.adminTournamentSyncRun.findUniqueOrThrow({ where: { id: run.id } });
+      return progress(latest, latest.errorLog ? (JSON.parse(latest.errorLog) as TeamImportState).rosters.length : latest.total);
+    }
+    if (!done) return progress(run, state.rosters.length);
+
+    const result = await saveTeamRosters(new Map(state.rosters), externalTournamentId, tx);
+    if (result.failed > 0) throw new Error(result.errors.join("\n"));
+    const saved = await tx.adminTournamentSyncRun.update({
+      where: { id: run.id },
+      data: {
+        status: TEAM_IMPORT_COMPLETED, created: result.created, updated: result.updated,
+        finishedAt: new Date(), errorLog: null,
+      },
+    });
+    return progress(saved, saved.total);
+  }, { timeout: 45_000 });
+}
+
 export async function importTournamentTeams(
   externalTournamentId: string,
   localTournamentId?: string
@@ -303,6 +412,14 @@ export async function importTournamentTeams(
     }
   }
 
+  return saveTeamRosters(teamMap, externalTournamentId, prisma);
+}
+
+async function saveTeamRosters(
+  teamMap: Map<string, string[]>,
+  externalTournamentId: string,
+  db: Prisma.TransactionClient,
+): Promise<TeamImportResult> {
   let created = 0, updated = 0, failed = 0;
   const errors: string[] = [];
 
@@ -314,7 +431,7 @@ export async function importTournamentTeams(
     if (nicks.length !== 5 || new Set(nicks).size !== 5) {
       throw new Error(`${teamName}: найдено ${nicks.length} игроков вместо 5. Составы сохранены без изменений`);
     }
-    const players = await prisma.player.findMany({ where: { nick: { in: nicks } } });
+    const players = await db.player.findMany({ where: { nick: { in: nicks } } });
     const playerMap = new Map(players.map(p => [p.nick, p.id]));
     const missing = nicks.filter(nick => !playerMap.has(nick));
     if (missing.length) {
@@ -340,12 +457,12 @@ export async function importTournamentTeams(
         player5Id: ids[4],
       };
 
-      const existing = await prisma.team.findFirst({ where: { name: teamName } });
+      const existing = await db.team.findFirst({ where: { name: teamName } });
       if (existing) {
-        await prisma.team.update({ where: { id: existing.id }, data: playerData });
+        await db.team.update({ where: { id: existing.id }, data: playerData });
         updated++;
       } else {
-        await prisma.team.create({ data: { name: teamName, ...playerData } });
+        await db.team.create({ data: { name: teamName, ...playerData } });
         created++;
       }
     } catch (err: unknown) {
@@ -355,7 +472,7 @@ export async function importTournamentTeams(
   }
 
   if (failed === 0) {
-    await prisma.adminTournament.updateMany({
+    await db.adminTournament.updateMany({
       where: { externalId: String(externalTournamentId) },
       data: { teamNamesJson: JSON.stringify([...teamMap.keys()]) },
     });
@@ -443,7 +560,7 @@ export async function syncPoolFromAdminWaitingList(
       select: { id: true },
     });
     const recentImport = tournament && await tx.adminTournamentSyncRun.findFirst({
-      where: { tournamentId: tournament.id },
+      where: { tournamentId: tournament.id, status: { in: ["Running", "Completed", "Failed"] } },
       orderBy: { startedAt: "desc" },
       select: { status: true },
     });

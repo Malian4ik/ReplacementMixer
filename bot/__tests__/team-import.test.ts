@@ -4,12 +4,12 @@ jest.mock("../../lib/prisma", () => ({ prisma: {
   adminTournament: { updateMany: jest.fn() },
 } }));
 jest.mock("../../services/admin-source.service", () => ({
-  adminLogin: jest.fn(), fetchParticipantList: jest.fn(),
+  adminLogin: jest.fn(), fetchParticipantList: jest.fn(), fetchTournamentTeams: jest.fn(), fetchTeamMemberNicks: jest.fn(),
 }));
 
 import { prisma } from "../../lib/prisma";
-import { fetchParticipantList } from "../../services/admin-source.service";
-import { importTournamentTeams } from "../../services/admin-tournament-import.service";
+import { fetchParticipantList, fetchTournamentTeams, fetchTeamMemberNicks } from "../../services/admin-source.service";
+import { importTournamentTeams, importTournamentTeamBatch } from "../../services/admin-tournament-import.service";
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -41,4 +41,45 @@ test("incomplete source rosters leave existing teams untouched", async () => {
   (fetchParticipantList as jest.Mock).mockResolvedValue(Array.from({ length: 4 }, (_, i) => ({ nick: `A${i}`, team: "A" })));
   await expect(importTournamentTeams("35")).rejects.toThrow("вместо 5");
   expect(prisma.team.update).not.toHaveBeenCalled();
+});
+
+test("team import resumes a later failed batch and publishes only complete rosters", async () => {
+  const teams = ["A", "B", "C", "D"].map(name => ({ id: name, name, modelSlug: "team" }));
+  const participants = teams.flatMap(({ name }) =>
+    Array.from({ length: 5 }, (_, i) => ({ uuid: name + i, nick: name + i })));
+  (fetchParticipantList as jest.Mock).mockResolvedValue(participants);
+  (fetchTournamentTeams as jest.Mock).mockResolvedValue(teams);
+  let fail = true;
+  (fetchTeamMemberNicks as jest.Mock).mockImplementation(async (id: string) => {
+    if (id === "C" && fail) throw new Error("HTTP 502");
+    return participants.filter(p => p.nick.startsWith(id)).map(p => p.nick);
+  });
+  const run = { id: "team-run", status: "TeamImportRunning", created: 0, updated: 0, failed: 0,
+    total: 4, startedAt: new Date(), errorLog: null as string | null };
+  const runs = {
+    findFirst: jest.fn(async () => run.errorLog ? { ...run } : null),
+    create: jest.fn(async ({ data }) => Object.assign(run, data)),
+    updateMany: jest.fn(async ({ data }) => { Object.assign(run, data); return { count: 1 }; }),
+    update: jest.fn(async ({ data }) => Object.assign(run, data)),
+  };
+  const db = {
+    ...prisma,
+    adminTournament: { ...prisma.adminTournament, findUnique: jest.fn(async () => ({ id: "36" })) },
+    adminTournamentSyncRun: runs,
+  };
+  Object.assign(prisma, db, { $transaction: async (operation: (tx: typeof db) => unknown) => operation(db) });
+
+  const start = await importTournamentTeamBatch("36");
+  expect(start.processed).toBe(0);
+  const next = await importTournamentTeamBatch("36", { syncRunId: start.syncRunId, offset: 0 });
+  expect(next.processed).toBe(2);
+  await expect(importTournamentTeamBatch("36", { syncRunId: start.syncRunId, offset: 2 })).rejects.toThrow("C: HTTP 502");
+  expect(prisma.team.update).not.toHaveBeenCalled();
+  expect((await importTournamentTeamBatch("36")).processed).toBe(2);
+
+  fail = false;
+  await expect(importTournamentTeamBatch("36", { syncRunId: start.syncRunId, offset: 2 }))
+    .resolves.toMatchObject({ total: 4, processed: 4, updated: 4, done: true });
+  expect(prisma.team.update).toHaveBeenCalledTimes(4);
+  expect((fetchTeamMemberNicks as jest.Mock).mock.calls.filter(([id]) => id === "A")).toHaveLength(1);
 });

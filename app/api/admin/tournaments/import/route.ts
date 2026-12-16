@@ -32,6 +32,7 @@ export async function POST(req: NextRequest) {
 /** Получить историю синхронизаций */
 export async function GET() {
   const runs = await prisma.adminTournamentSyncRun.findMany({
+    where: { status: { in: ["Running", "Completed", "Failed"] } },
     orderBy: { startedAt: "desc" },
     take: 20,
     include: { tournament: { select: { name: true } } },

@@ -46,6 +46,12 @@ interface TeamImportResult {
   errors: string[];
 }
 
+interface TeamImportProgress extends TeamImportResult {
+  syncRunId: string;
+  processed: number;
+  done: boolean;
+}
+
 async function readApiJson(response: Response) {
   const text = await response.text();
   const contentType = response.headers.get("content-type") ?? "";
@@ -69,6 +75,7 @@ export default function ImportPage() {
   const [importProgress, setImportProgress] = useState<ParticipantImportProgress | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [teamResult, setTeamResult] = useState<TeamImportResult | null>(null);
+  const [teamProgress, setTeamProgress] = useState<TeamImportProgress | null>(null);
   const [teamError, setTeamError] = useState<string | null>(null);
   const [poolResult, setPoolResult] = useState<{ added: number; updated: number; notFound: number; errors: string[] } | null>(null);
   const [poolError, setPoolError] = useState<string | null>(null);
@@ -148,14 +155,43 @@ export default function ImportPage() {
 
   const teamImportMutation = useMutation({
     mutationFn: async (tournamentId: string) => {
-      const res = await fetch("/api/admin/tournaments/import/teams", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tournamentId }),
-      });
-      const data = await readApiJson(res);
-      if (!res.ok) throw new Error(data.error ?? "Ошибка импорта команд");
-      return data as TeamImportResult;
+      setTeamError(null);
+      setTeamResult(null);
+      setTeamProgress(null);
+
+      let progress: TeamImportProgress | undefined;
+      do {
+        let retries = 0;
+        while (true) {
+          try {
+            const res: Response = await fetch("/api/admin/tournaments/import/teams", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                tournamentId,
+                continuation: progress && { syncRunId: progress.syncRunId, offset: progress.processed },
+              }),
+            });
+            const data = await readApiJson(res) as TeamImportProgress & { error?: string };
+            if (!res.ok) throw new Error(data.error ?? "Ошибка импорта команд");
+            if (progress && !data.done && data.processed <= progress.processed) {
+              throw new Error("Импорт остановился. Нажмите «Импортировать команды», чтобы продолжить.");
+            }
+            progress = data;
+            setTeamProgress(progress);
+            setTeamError(null);
+            break;
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            const transient = /\b(?:502|503|504)\b|FUNCTION_INVOCATION_TIMEOUT|timeout|timed out|Failed to fetch/i.test(message);
+            if (!transient || retries >= 3) throw error;
+            const seconds = [12, 25, 45][retries++];
+            setTeamError(`Админка временно недоступна. Повтор через ${seconds} сек.`);
+            await new Promise<void>(resolve => setTimeout(resolve, seconds * 1000));
+          }
+        }
+      } while (!progress?.done);
+      return progress;
     },
     onSuccess: (data) => {
       setTeamResult(data);
@@ -301,7 +337,7 @@ export default function ImportPage() {
 
           {teamImportMutation.isPending && (
             <div style={{ marginTop: 12, padding: "8px 12px", background: "rgba(0,212,232,0.06)", border: "1px solid rgba(0,212,232,0.2)", borderRadius: 6, fontSize: 12, color: "var(--accent)" }}>
-              Загружаю команды... это может занять до 30 сек.
+              {teamProgress ? `Составы: ${teamProgress.processed} из ${teamProgress.total}` : "Загружаю список команд…"}
             </div>
           )}
 
