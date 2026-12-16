@@ -262,9 +262,10 @@ export async function importTournamentTeams(
   externalTournamentId: string,
   localTournamentId?: string
 ): Promise<TeamImportResult> {
-  await adminLogin();
+  const signal = AbortSignal.timeout(220_000);
+  await adminLogin(signal);
 
-  const participants = await fetchParticipantList(externalTournamentId);
+  const participants = await fetchParticipantList(externalTournamentId, signal);
   const teamMap = new Map<string, string[]>(); // teamName → [nick, ...]
 
   for (const p of participants) {
@@ -285,14 +286,16 @@ export async function importTournamentTeams(
 
     const uuidToNick = new Map(participants.map(({ uuid, nick }) => [uuid, nick]));
     const nickSet = new Set(uuidToNick.values());
-    const batchSize = 6;
+    const batchSize = 2;
 
     for (let offset = 0; offset < teamInfos.length; offset += batchSize) {
       const batch = teamInfos.slice(offset, offset + batchSize);
       const members = await Promise.all(batch.map(info =>
         info.id.startsWith("__idx_")
           ? Promise.resolve([])
-          : fetchTeamMemberNicks(info.id, uuidToNick, info.modelSlug)
+          : fetchTeamMemberNicks(info.id, uuidToNick, info.modelSlug, signal).catch((error: unknown) => {
+              throw new Error(`${info.name}: ${error instanceof Error ? error.message : String(error)}`);
+            })
       ));
       for (const [index, info] of batch.entries()) {
         teamMap.set(info.name, members[index].filter(nick => nickSet.has(nick)));

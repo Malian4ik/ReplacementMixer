@@ -25,6 +25,7 @@ interface ActiveGameTeam {
 }
 
 interface ActiveGame {
+  upcoming?: boolean;
   id: string;
   round: number;
   slot: number;
@@ -177,7 +178,7 @@ export default function JudgePage() {
   });
 
   // Follow the authoritative admin status so the next game appears promptly.
-  const { data: activeMatch, isLoading: loadingMatch, refetch: refetchMatch } = useQuery<ActiveGame | null>({
+  const { data: activeMatch, isLoading: loadingMatch, isError: activeMatchError, refetch: refetchMatch } = useQuery<ActiveGame | null>({
     queryKey: ["active-match"],
     queryFn: async () => {
       const response = await fetch("/api/schedule/matches/active", { cache: "no-store" });
@@ -561,6 +562,11 @@ export default function JudgePage() {
         </div>
       ) : (
         <>
+        {activeMatchError && (
+          <div role="status" style={{ padding: "8px 16px", color: "var(--text-muted)" }}>
+            Не удалось обновить данные матча. Панель повторит запрос автоматически.
+          </div>
+        )}
         {activeMatch && (
         <div style={{ flexShrink: 0, display: "flex", flexDirection: "column", overflow: "auto", padding: "12px 16px", gap: 10, borderBottom: "1px solid var(--border)" }}>
 
@@ -570,7 +576,7 @@ export default function JudgePage() {
               <span style={{ fontSize: 18 }}>🟢</span>
               <div>
                 <div style={{ fontSize: 14, fontWeight: 800, color: "#34d399" }}>
-                  АКТИВНЫЙ МАТЧ
+                  {activeMatch.upcoming ? "БЛИЖАЙШИЙ МАТЧ" : "АКТИВНЫЙ МАТЧ"}
                 </div>
                 <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
                   Round {activeMatch.round} · Слот {activeMatch.slot} ·{" "}

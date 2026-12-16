@@ -9,6 +9,7 @@
 
 import { adminLogin, fetchTournamentScheduleData, getAdminHeaders, type AdminMatchInfo } from "./admin-source.service";
 import { prisma } from "@/lib/prisma";
+import { orderPoolEntries, uniquePoolPlayers } from "@/lib/pool-order";
 
 const BASE = (process.env.ADMIN_SOURCE_URL ?? "")
   .replace(/^\uFEFF/, "")
@@ -48,6 +49,7 @@ export interface ActiveGame {
   homeTeam: ActiveGameTeam;
   awayTeam: ActiveGameTeam;
   substituteQueue: QueueEntry[];
+  upcoming?: boolean;
 }
 
 // ── In-memory cache ────────────────────────────────────────────────────────────
@@ -55,9 +57,10 @@ export interface ActiveGame {
 const CACHE_TTL_MS = 5 * 1000;
 let cacheData: ActiveGame | null = null;
 let cacheFetchedAt = 0;
+let cachedTournament: string | null = null;
 
-function cacheValid(): boolean {
-  return !!cacheData && Date.now() - cacheFetchedAt < CACHE_TTL_MS;
+function cacheValid(tournamentId: string | null): boolean {
+  return cachedTournament === tournamentId && Date.now() - cacheFetchedAt < CACHE_TTL_MS;
 }
 
 export function invalidateActiveGameCache(): void {
@@ -82,6 +85,7 @@ interface RawGame {
   slot: number;
   homeTeamName: string;
   awayTeamName: string;
+  upcoming?: boolean;
 }
 
 function parseRowToGame(row: string): RawGame | null {
@@ -112,55 +116,33 @@ function isAdminStatusActive(row: string): boolean {
     extractField(row, "status") ||
     extractField(row, "get_status_display") || "";
   // Match both Latin ("active", "live") and Cyrillic ("Активный", "Идёт")
-  return /activ|Актив|идёт|live|in.prog/i.test(status);
+  return /^(?:active|live|in[ -]progress|активный|ид[её]т)$/iu.test(status);
 }
 
-async function fetchRawGameFromAdmin(): Promise<RawGame | null> {
-  if (!BASE) return null;
+async function fetchRawGameFromAdmin(tournamentId: string | null): Promise<RawGame | null> {
+  const signal = AbortSignal.timeout(25_000);
+  await adminLogin(signal);
 
-  // Authentication failures are unavailable data, not proof that a match ended.
-  await adminLogin();
+  const url = new URL("/admin/tournaments/game/", BASE);
+  url.searchParams.set("status__exact", "ACTIVE");
+  if (tournamentId) url.searchParams.set("tournament__id__exact", tournamentId);
+  const res = await fetch(url, { headers: getAdminHeaders(), cache: "no-store", signal });
+  if (!res.ok) throw new Error(`Active match source unavailable: HTTP ${res.status}`);
 
-  // In the current Django list the status column is ordering field 2.
-  // Descending order puts Pending/Active before the large Complete archive;
-  // the active row currently sits after the pending pages.
-  const candidates = [
-    `${BASE}/admin/tournaments/game/?status__exact=ACTIVE`,
-    ...Array.from({ length: 10 }, (_, page) =>
-      `${BASE}/admin/tournaments/game/?o=-2${page > 0 ? `&p=${page + 1}` : ""}`
-    ),
-    ...Array.from({ length: 10 }, (_, page) =>
-      `${BASE}/admin/tournaments/game/${page > 0 ? `?p=${page + 1}` : ""}`
-    ),
-  ];
-
-  let validLists = 0;
-  for (const url of candidates) {
-    let res: Response;
-    try { res = await fetch(url, { headers: getAdminHeaders(), cache: "no-store", signal: AbortSignal.timeout(10_000) }); }
-    catch { continue; }
-    if (!res.ok) continue;
-
-    const html = await res.text();
-    const listMatch = html.match(/id="result_list"[^>]*>([\s\S]*)/);
-    if (
-      !listMatch && url === candidates[0] &&
-      /id="changelist-form"/.test(html) && !/name="password"/.test(html)
-    ) return null;
-    if (!listMatch) continue;
-    validLists++;
-
-    for (const [, row] of [...listMatch[1].matchAll(/<tr[^>]*class="[^"]*row[^"]*"[^>]*>([\s\S]*?)<\/tr>/g)]) {
+  const html = await res.text();
+  if (/name="password"/.test(html)) throw new Error("Active match source unavailable");
+  const list = html.match(/<table\b[^>]*id="result_list"[^>]*>([\s\S]*?)<\/table>/i);
+  if (list) {
+    for (const [, row] of list[1].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
       if (!isAdminStatusActive(row)) continue;
       const game = parseRowToGame(row);
-      if (game) return game;
+      if (!game) throw new Error("Active match row could not be read");
+      return game;
     }
-    // A successful filtered list is authoritative, including an empty list.
-    if (url === candidates[0]) return null;
+    return null;
   }
-
-  if (validLists === 0) throw new Error("Active match source unavailable");
-  return null;
+  if (/id="changelist-form"/.test(html)) return null;
+  throw new Error("Active match source unavailable");
 }
 
 function isCompletedStatus(status: string | undefined): boolean {
@@ -184,17 +166,10 @@ export function pickNextScheduledGame(
     .sort((left, right) => left.scheduledAt!.getTime() - right.scheduledAt!.getTime())[0] ?? null;
 }
 
-async function fetchNextRawGameFromAdmin(): Promise<RawGame | null> {
-  const tournament = await prisma.adminTournament.findFirst({
-    where: { isActive: true },
-    orderBy: { updatedAt: "desc" },
-    select: { externalId: true },
-  });
-  if (!tournament) return null;
+async function fetchNextRawGameFromAdmin(tournamentId: string | null): Promise<RawGame | null> {
+  if (!tournamentId) return null;
 
-  const next = pickNextScheduledGame(
-    await fetchTournamentScheduleData(tournament.externalId)
-  );
+  const next = pickNextScheduledGame(await fetchTournamentScheduleData(tournamentId));
   if (!next?.id) return null;
 
   return {
@@ -203,6 +178,7 @@ async function fetchNextRawGameFromAdmin(): Promise<RawGame | null> {
     slot: 0,
     homeTeamName: next.homeTeam,
     awayTeamName: next.awayTeam,
+    upcoming: true,
   };
 }
 
@@ -299,10 +275,9 @@ async function fetchSubstituteQueue(): Promise<QueueEntry[]> {
     },
     include: { player: { select: { id: true, nick: true } } },
     orderBy: { joinTime: "asc" },
-    take: 100,
   });
 
-  return entries.map((e, i) => ({
+  return uniquePoolPlayers(orderPoolEntries(entries)).slice(0, 100).map((e, i) => ({
     playerId: e.playerId,
     nick: e.player.nick,
     position: i + 1,
@@ -312,14 +287,22 @@ async function fetchSubstituteQueue(): Promise<QueueEntry[]> {
 // ── Public API ─────────────────────────────────────────────────────────────────
 
 export async function fetchActiveGame(): Promise<ActiveGame | null> {
-  if (cacheValid()) return cacheData;
+  const selected = BASE
+    ? await prisma.adminTournament.findFirst({
+        where: { isActive: true },
+        orderBy: { updatedAt: "desc" },
+        select: { externalId: true },
+      })
+    : null;
+  const tournamentId = selected?.externalId ?? null;
+  if (cacheValid(tournamentId)) return cacheData;
 
   let raw: RawGame | null = null;
 
   if (BASE) {
     try {
-      raw = await fetchRawGameFromAdmin();
-      if (!raw) raw = await fetchNextRawGameFromAdmin();
+      raw = await fetchRawGameFromAdmin(tournamentId);
+      if (!raw) raw = await fetchNextRawGameFromAdmin(tournamentId);
     } catch (err) {
       console.error("[active-match] admin scraping failed:", err);
       throw err;
@@ -338,6 +321,7 @@ export async function fetchActiveGame(): Promise<ActiveGame | null> {
 
   if (!raw) {
     cacheData = null;
+    cachedTournament = tournamentId;
     cacheFetchedAt = Date.now();
     return null;
   }
@@ -353,7 +337,8 @@ export async function fetchActiveGame(): Promise<ActiveGame | null> {
     throw new Error("Active match roster unavailable");
   }
 
-  cacheData = { id: raw.id, round: raw.round, slot: raw.slot, homeTeam, awayTeam, substituteQueue };
+  cacheData = { id: raw.id, round: raw.round, slot: raw.slot, homeTeam, awayTeam, substituteQueue, upcoming: raw.upcoming };
+  cachedTournament = tournamentId;
   cacheFetchedAt = Date.now();
   return cacheData;
 }

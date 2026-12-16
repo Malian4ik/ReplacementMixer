@@ -53,4 +53,28 @@ describe("active match source failures", () => {
     const { fetchActiveGame } = await import("../../services/active-match.service");
     await expect(fetchActiveGame()).resolves.toBeNull();
   });
+
+  it("reads the live game only from the selected tournament and returns its rosters", async () => {
+    const source = await import("../../services/admin-source.service");
+    jest.mocked(source.adminLogin).mockResolvedValue();
+    const { prisma } = await import("@/lib/prisma");
+    (prisma.adminTournament.findFirst as jest.Mock).mockResolvedValue({ externalId: "36" });
+    (prisma.team.findFirst as jest.Mock).mockImplementation(async ({ where }) => ({
+      id: where.name, name: where.name, player1Id: where.name,
+    }));
+    (prisma.player.findMany as jest.Mock).mockImplementation(async ({ where }) =>
+      where.id.in.map((id: string) => ({ id, nick: id, mainRole: 1, flexRole: 4, mmr: 6400 })));
+    (prisma.substitutionPoolEntry.findMany as jest.Mock).mockResolvedValue([]);
+    const html = '<table id="result_list"><tr class="data-row"><td class="field-status">Активный</td>'
+      + '<td class="field-planned_time"><a href="/admin/tournaments/game/match-1/change/">Time</a></td>'
+      + '<td class="field-team_1_name">Team ca</td><td class="field-team_2_name">Team tv/maloydotos</td></tr></table>';
+    global.fetch = jest.fn().mockResolvedValue(new Response(html));
+    const { fetchActiveGame } = await import("../../services/active-match.service");
+    await expect(fetchActiveGame()).resolves.toMatchObject({
+      id: "match-1", homeTeam: { name: "Team ca" }, awayTeam: { name: "Team tv/maloydotos" },
+    });
+    const url = (global.fetch as jest.Mock).mock.calls[0][0] as URL;
+    expect(url.searchParams.get("tournament__id__exact")).toBe("36");
+    expect(url.searchParams.get("status__exact")).toBe("ACTIVE");
+  });
 });

@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises";
+
 /**
  * Клиент для работы с Django-админкой турнира (HTML scraping).
  * Env vars:
@@ -94,6 +96,8 @@ export function getAdminHeaders(): HeadersInit {
   return makeHeaders();
 }
 
+class AdminDetailNotFound extends Error {}
+
 /** Failed detail pages must not silently become players with zero MMR. */
 async function fetchAdminDetailHtml(path: string, signal?: AbortSignal): Promise<string> {
   let lastError: unknown;
@@ -104,11 +108,16 @@ async function fetchAdminDetailHtml(path: string, signal?: AbortSignal): Promise
       const res = await fetch(`${BASE}${path}`, {
         headers: makeHeaders(), signal: signal ? AbortSignal.any([signal, timeout]) : timeout, cache: "no-store",
       });
+      if (res.status === 404) throw new AdminDetailNotFound(`Admin detail ${path}: HTTP 404`);
       if (!res.ok) throw new Error(`Admin detail ${path}: HTTP ${res.status}`);
       const html = await res.text();
       if (/name="password"/.test(html)) throw new Error("Сессия админки завершилась");
       return html;
-    } catch (error) { lastError = error; }
+    } catch (error) {
+      if (error instanceof AdminDetailNotFound) throw error;
+      lastError = error;
+      if (attempt < 2) await delay(750 * (attempt + 1), undefined, { signal });
+    }
   }
   throw lastError;
 }
@@ -658,25 +667,28 @@ function parseTeamList(html: string, modelSlug: string): AdminTeamInfo[] {
 export async function fetchTeamMemberNicks(
   teamId: string,
   uuidToNick: Map<string, string>,
-  modelSlug = "team"
+  modelSlug = "team",
+  signal?: AbortSignal,
 ): Promise<string[]> {
-  // Try candidate detail URLs
-  const urlCandidates = [
-    `${BASE}/admin/tournaments/${modelSlug}/${teamId}/change/`,
-    `${BASE}/admin/tournaments/tournamentteam/${teamId}/change/`,
-    `${BASE}/admin/tournaments/team/${teamId}/change/`,
-  ];
-
-  // Deduplicate candidates
-  const seenUrls = new Set<string>();
-  const uniqueCandidates = urlCandidates.filter(u => seenUrls.has(u) ? false : (seenUrls.add(u), true));
-
-  let html = "";
-  for (const url of uniqueCandidates) {
-    const res = await fetch(url, { headers: makeHeaders() });
-    if (res.ok) { html = await res.text(); break; }
+  const models = new Set([modelSlug, "tournamentteam", "team"]);
+  let html: string | undefined;
+  for (const model of models) {
+    try {
+      html = await fetchAdminDetailHtml(`/admin/tournaments/${model}/${teamId}/change/`, signal);
+      break;
+    } catch (error) {
+      if (!(error instanceof AdminDetailNotFound)) throw error;
+    }
   }
-  if (!html) return [];
+  if (!html) throw new Error("Карточка команды не найдена в админке");
+
+  const inlineIds = [...html.matchAll(/<input[^>]*\bname="qualification_participants-\d+-id"[^>]*>/gi)]
+    .map(([tag]) => tag.match(/\bvalue="([0-9a-f-]{36})"/i)?.[1])
+    .filter((id): id is string => Boolean(id));
+  if (inlineIds.length) {
+    const names = inlineIds.map((id) => uuidToNick.get(id));
+    if (names.every((name): name is string => Boolean(name))) return names;
+  }
 
   const nicks: string[] = [];
   const seen = new Set<string>();

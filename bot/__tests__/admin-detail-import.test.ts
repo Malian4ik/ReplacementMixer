@@ -64,3 +64,16 @@ test("reads both roles from the labeled SportPoPro read-only profile field", asy
     { mmr: 4847, mainRole: 1, flexRole: 4 },
   ]);
 });
+
+test("a 502 from a team card is retried, then member IDs resolve through the participant list", async () => {
+  const source = await import("../../services/admin-source.service");
+  const attempts = jest.fn()
+    .mockResolvedValueOnce(new Response("bad gateway", { status: 502 }))
+    .mockResolvedValueOnce(new Response(
+      '<input type="hidden" name="qualification_participants-0-id" value="' + participant + '">',
+    ));
+  global.fetch = attempts as typeof fetch;
+  await expect(source.fetchTeamMemberNicks("team-1", new Map([[participant, "player name"]])))
+    .resolves.toEqual(["player name"]);
+  expect(attempts).toHaveBeenCalledTimes(2);
+});
