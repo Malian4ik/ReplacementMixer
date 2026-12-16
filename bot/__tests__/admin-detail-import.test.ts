@@ -52,3 +52,15 @@ test("checked admin roles populate both primary and flex positions", async () =>
     { mainRole: 5, flexRole: 4 },
   ]);
 });
+
+test("reads both roles from the labeled SportPoPro read-only profile field", async () => {
+  global.fetch = jest.fn(async url => {
+    const path = String(url);
+    return new Response(path.includes("participant/?") ? list
+      : path.includes(`/participant/${participant}/`) ? detail
+      : '<input name="rating" type="number" value="4847"><div class="field-line"><div><label class="font-semibold">Предпочитаемые роли</label></div><div class="grow relative"><div class="readonly break-words max-w-2xl">CARRY, SOFT_SUPPORT</div></div></div>');
+  }) as typeof fetch;
+  await expect(fetchAllParticipants("36")).resolves.toMatchObject([
+    { mmr: 4847, mainRole: 1, flexRole: 4 },
+  ]);
+});

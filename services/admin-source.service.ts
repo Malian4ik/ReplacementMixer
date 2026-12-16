@@ -418,10 +418,13 @@ async function fetchUserDetail(userUuid: string, signal?: AbortSignal): Promise<
   // Try 4: readonly display — <div class="field-preferred_roles">...<div class="readonly">CARRY</div>
   if (selectedRoles.length === 0) {
     const fieldBlock = html.match(/class="[^"]*field-preferred_roles[^"]*"[\s\S]{0,400}?(?:<div[^>]*class="[^"]*readonly[^"]*"[^>]*>([\s\S]*?)<\/div>|<p[^>]*>([\s\S]*?)<\/p>)/i);
-    if (fieldBlock) {
-      const rawRoleText = (fieldBlock[1] ?? fieldBlock[2] ?? "").replace(/<[^>]+>/g, "").toUpperCase();
-      for (const token of rawRoleText.split(/[^A-Z_]+/)) addRole(token);
-    }
+    // SportPoPro renders this read-only field without a field-preferred_roles class.
+    const labeledField = html.match(
+      /<label\b[^>]*>\s*(?:Предпочитаемые роли|Preferred roles)\s*<\/label>[\s\S]{0,700}?<div\b[^>]*class="[^"]*\breadonly\b[^"]*"[^>]*>([^<]*)<\/div>/i,
+    );
+    const rawRoleText = (fieldBlock?.[1] ?? fieldBlock?.[2] ?? labeledField?.[1] ?? "")
+      .replace(/<[^>]+>/g, "").toUpperCase();
+    for (const token of rawRoleText.split(/[^A-Z_]+/)) addRole(token);
   }
 
   const telegramMatch = html.match(/name="telegram"\s+[^>]*value="([^"]*)"/);
